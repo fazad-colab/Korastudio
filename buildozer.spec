@@ -20,7 +20,7 @@ source.exclude_exts = spec,md,yml,txt
 source.exclude_dirs = tests,bin,.buildozer,.github,__pycache__
 
 # (str) Version de l'application (alignee sur OMNIMATH_META)
-version = 2.0.0
+version = 1.0.0
 
 # (list) Dependances Python requises
 # Note : fpdf2 est requis pour l'onglet Notes PDF ; Pillow pour le moteur image
@@ -57,7 +57,7 @@ android.add_build_tools = 34.0.0
 android.accept_sdk_license = True
 
 # (list) Architectures cibles (arm64-v8a uniquement pour un APK leger et moderne)
-android.archs = arm64-v8a
+android.arch = arm64-v8a
 
 # (bool) Autoriser la sauvegarde automatique Android
 android.allow_backup = True
