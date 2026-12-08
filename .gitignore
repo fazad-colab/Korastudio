@@ -1,0 +1,13 @@
+# Fichiers temporaires Python et Buildozer
+__pycache__/
+*.py[cod]
+*$py.class
+.buildozer/
+bin/
+
+# Données locales et historiques personnels
+korastudio_config.json
+omnimath_settings.json
+historique_conversions.txt
+assets_cache/
+tmp/
