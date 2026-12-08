@@ -57,7 +57,7 @@ android.add_build_tools = 34.0.0
 android.accept_sdk_license = True
 
 # (list) Architectures cibles (arm64-v8a uniquement pour un APK leger et moderne)
-android.arch = arm64-v8a
+android.archs = arm64-v8a
 
 # (bool) Autoriser la sauvegarde automatique Android
 android.allow_backup = True
