@@ -9,7 +9,7 @@ on:
 
 jobs:
   build:
-    name: Build APK
+    name: Compilation de l'APK avec Buildozer
     runs-on: ubuntu-22.04
     timeout-minutes: 120
 
@@ -32,7 +32,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential git zip unzip wget openjdk-17-jdk \
+            build-essential git zip unzip wget \
             autoconf libtool pkg-config zlib1g-dev \
             libncurses5-dev libncursesw5-dev libtinfo6 \
             cmake libffi-dev libssl-dev automake gettext
@@ -48,33 +48,25 @@ jobs:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-korastudio-arm64-v3-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+          key: buildozer-korastudio-arm64-v4-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            buildozer-korastudio-arm64-v3-${{ runner.os }}-
+            buildozer-korastudio-arm64-v4-${{ runner.os }}-
 
-      - name: Préparation du SDK Android et build-tools 34.0.0
+      - name: Préparation du SDK Android (cmdline-tools & build-tools 34.0.0)
         run: |
           SDK_DIR="$HOME/.buildozer/android/platform/android-sdk"
-          mkdir -p "$SDK_DIR"
-
-          if [ ! -f "$SDK_DIR/tools/bin/sdkmanager" ]; then
-            wget -q https://dl.google.com/android/repository/sdk-tools-linux-4333796.zip -O /tmp/sdk-tools.zip
-            unzip -qo /tmp/sdk-tools.zip -d "$SDK_DIR"
-          fi
-
           mkdir -p "$SDK_DIR/cmdline-tools"
-          if [ ! -d "$SDK_DIR/cmdline-tools/latest" ]; then
+          if [ ! -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
             wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/cmdtools.zip
             unzip -qo /tmp/cmdtools.zip -d /tmp/cmdtools
             rm -rf "$SDK_DIR/cmdline-tools/latest"
             mv /tmp/cmdtools/cmdline-tools "$SDK_DIR/cmdline-tools/latest"
           fi
-
-          yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" --licenses || true
-          yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0" || true
+          yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" --licenses > /dev/null || true
+          yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Compilation de l'APK avec Buildozer
-        run: yes | buildozer -v android debug
+        run: buildozer -v android debug
 
       - name: Téléversement de l'APK dans les artefacts
         uses: actions/upload-artifact@v4
