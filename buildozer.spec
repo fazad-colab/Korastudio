@@ -22,6 +22,9 @@ source.exclude_dirs = tests,bin,.buildozer,.github,__pycache__
 # (str) Version de l'application (alignée sur OMNIMATH_META)
 version = 1.0.0
 
+android.ndk = 25b
+android.build_tools_version = 34.0.0
+
 # (list) Dépendances Python requises
 # Note : fpdf2 est requis pour l'onglet Notes PDF ; Pillow pour le moteur image
 requirements = python3,kivy==2.3.0,pillow,fpdf2
