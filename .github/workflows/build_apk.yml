@@ -17,27 +17,9 @@ jobs:
       - name: Récupération du code
         uses: actions/checkout@v4
 
-      - name: Installation de build-tools 34.0.0 et aidl
-        run: |
-          SDK_ROOT="${HOME:-/github/home}/.buildozer/android/platform/android-sdk"
-          mkdir -p "$SDK_ROOT/cmdline-tools"
-
-          if [ ! -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
-            apt-get update && apt-get install -y wget unzip
-            wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/cmdtools.zip
-            unzip -qo /tmp/cmdtools.zip -d /tmp/cmdtools
-            rm -rf "$SDK_ROOT/cmdline-tools/latest"
-            mv /tmp/cmdtools/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
-          fi
-
-          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
-          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
-
-          ls -l "$SDK_ROOT/build-tools/34.0.0/aidl"
-
       - name: Compilation avec Buildozer
         run: |
-          buildozer -v android debug
+          yes | buildozer -v android debug
 
       - name: Sauvegarde de l'APK
         uses: actions/upload-artifact@v4
