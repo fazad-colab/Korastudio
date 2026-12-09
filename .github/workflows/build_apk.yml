@@ -62,6 +62,10 @@ jobs:
             rm -rf "$SDK_DIR/cmdline-tools/latest"
             mv /tmp/cmdtools/cmdline-tools "$SDK_DIR/cmdline-tools/latest"
           fi
+          # Création du lien symbolique pour que Buildozer trouve sdkmanager dans tools/bin
+          if [ ! -e "$SDK_DIR/tools" ]; then
+            ln -s "$SDK_DIR/cmdline-tools/latest" "$SDK_DIR/tools"
+          fi
           yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" --licenses > /dev/null || true
           yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
