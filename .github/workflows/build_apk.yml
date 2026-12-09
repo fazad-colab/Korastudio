@@ -43,14 +43,14 @@ jobs:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-korastudio-arm64-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+          key: buildozer-korastudio-arm64-v2-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            buildozer-korastudio-arm64-${{ runner.os }}-
+            buildozer-korastudio-arm64-v2-${{ runner.os }}-
 
       - name: Compilation de l'APK avec Buildozer
         run: |
-          # Le 'yes |' accepte automatiquement les licences Android lors du premier téléchargement
-          yes | buildozer -v android debug
+          # Redirection de l'erreur 'Broken pipe' de 'yes' vers /dev/null
+          yes 2>/dev/null | buildozer -v android debug
 
       - name: Téléversement de l'APK dans les artefacts
         uses: actions/upload-artifact@v4
