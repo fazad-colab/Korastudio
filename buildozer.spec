@@ -1,4 +1,5 @@
 [app]
+
 title = KoraStudio
 package.name = korastudio
 package.domain = dev.omnimath
@@ -11,11 +12,12 @@ source.exclude_dirs = tests,bin,.buildozer,.github,__pycache__
 version = 1.0.0
 requirements = python3,kivy==2.3.0,pillow,fpdf2
 
-icon.filename = assets/logo.png
-presplash.filename = assets/logo.png
+icon.filename = %(source.dir)s/assets/logo.png
+presplash.filename = %(source.dir)s/assets/logo.png
 
 orientation = portrait
 fullscreen = 0
+
 android.permissions = READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,READ_MEDIA_IMAGES,READ_MEDIA_VIDEO,READ_MEDIA_AUDIO
 
 android.api = 34
@@ -36,5 +38,6 @@ log_level = 2
 warn_on_root = 0
 
 [buildozer]
+
 log_level = 2
 warn_on_root = 0
