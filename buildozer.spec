@@ -9,7 +9,7 @@ source.exclude_exts = spec,md,yml,txt
 source.exclude_dirs = tests,bin,.buildozer,.github,__pycache__
 
 version = 1.0.0
-requirements = python3,pillow,fpdf2,kivy,plyer@https://github.com/kivy/plyer/archive/master.zip,pillow,android,pyjnius,requests,urllib3,certifi,idna,chardet
+requirements = python3,pillow,fpdf2,kivy,plyer@https://github.com/kivy/plyer/archive/master.zip,android,pyjnius,requests,urllib3,certifi,idna,chardet
 
 icon.filename = assets/logo.png
 presplash.filename = assets/logo.png
@@ -24,7 +24,7 @@ android.minapi = 24
 android.archs = arm64-v8a
 android.ndk = 25b
 android.ndk_api = 24
-android.sdk = 34
+#android.sdk = 34
 android.build_tools_version = 34.0.0
 android.accept_sdk_license = True
 
