@@ -21,9 +21,13 @@ android.permissions = READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,READ_MEDIA_IM
 
 android.api = 34
 android.minapi = 24
+android.archs = arm64-v8a
 android.ndk = 25b
 android.ndk_api = 24
-android.archs = arm64-v8a
+android.sdk = 34
+android.build_tools_version = 34.0.0
+android.accept_sdk_license = True
+
 
 android.release_artifact = apk
 android.sign = True
