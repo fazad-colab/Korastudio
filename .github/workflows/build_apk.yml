@@ -17,6 +17,20 @@ jobs:
       - name: Récupération du code
         uses: actions/checkout@v4
 
+      - name: Préparation du SDK et build-tools 34.0.0
+        run: |
+          SDK_DIR="/github/home/.buildozer/android/platform/android-sdk"
+          mkdir -p "$SDK_DIR"
+
+          if [ ! -f "$SDK_DIR/tools/bin/sdkmanager" ]; then
+            apt-get update && apt-get install -y wget unzip
+            wget -q https://dl.google.com/android/repository/commandlinetools-linux-6514223_latest.zip -O /tmp/cmdtools.zip
+            unzip -qo /tmp/cmdtools.zip -d "$SDK_DIR"
+          fi
+
+          yes | "$SDK_DIR/tools/bin/sdkmanager" --sdk_root="$SDK_DIR" --licenses > /dev/null 2>&1 || true
+          yes | "$SDK_DIR/tools/bin/sdkmanager" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
       - name: Compilation avec Buildozer
         run: |
           yes | buildozer -v android debug
@@ -24,5 +38,5 @@ jobs:
       - name: Sauvegarde de l'APK
         uses: actions/upload-artifact@v4
         with:
-          name: KoraStudio-APK
+          name: KoraStudio-v1.0.0-APK
           path: bin/*.apk
