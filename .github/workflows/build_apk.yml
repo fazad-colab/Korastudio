@@ -17,24 +17,22 @@ jobs:
       - name: Récupération du code
         uses: actions/checkout@v4
 
-      - name: Installation de build-tools (recherche du bon chemin)
+      - name: Installation de build-tools 34.0.0 et aidl
         run: |
-          # 1. On cherche où se trouve sdkmanager dans l'image Docker
-          SDKM_PATH=$(find / -type f -name sdkmanager 2>/dev/null | head -n 1)
-          
-          if [ -z "$SDKM_PATH" ]; then
-            echo "sdkmanager introuvable, on tente une installation via le SDK interne"
-            SDKM_PATH="$HOME/.buildozer/android/platform/android-sdk/tools/bin/sdkmanager"
+          SDK_ROOT="${HOME:-/github/home}/.buildozer/android/platform/android-sdk"
+          mkdir -p "$SDK_ROOT/cmdline-tools"
+
+          if [ ! -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            apt-get update && apt-get install -y wget unzip
+            wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/cmdtools.zip
+            unzip -qo /tmp/cmdtools.zip -d /tmp/cmdtools
+            rm -rf "$SDK_ROOT/cmdline-tools/latest"
+            mv /tmp/cmdtools/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
           fi
-          
-          echo "Utilisation de sdkmanager : $SDKM_PATH"
-          SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
-          
-          # 2. Acceptation des licences et installation de build-tools
-          yes | "$SDKM_PATH" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
-          yes | "$SDKM_PATH" --sdk_root="$SDK_ROOT" "build-tools;34.0.0" > /dev/null 2>&1
-          
-          # 3. Vérification que l'outil aidl est bien présent
+
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
           ls -l "$SDK_ROOT/build-tools/34.0.0/aidl"
 
       - name: Compilation avec Buildozer
