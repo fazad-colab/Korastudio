@@ -17,22 +17,25 @@ jobs:
       - name: Récupération du code
         uses: actions/checkout@v4
 
-      # --- ÉTAPE AJOUTÉE : Installation manuelle de build-tools ---
-      - name: Installation de build-tools et acceptation des licences
+      - name: Installation de build-tools (recherche du bon chemin)
         run: |
-          # Localisation du sdkmanager dans l'image Docker
+          # 1. On cherche où se trouve sdkmanager dans l'image Docker
+          SDKM_PATH=$(find / -type f -name sdkmanager 2>/dev/null | head -n 1)
+          
+          if [ -z "$SDKM_PATH" ]; then
+            echo "sdkmanager introuvable, on tente une installation via le SDK interne"
+            SDKM_PATH="$HOME/.buildozer/android/platform/android-sdk/tools/bin/sdkmanager"
+          fi
+          
+          echo "Utilisation de sdkmanager : $SDKM_PATH"
           SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
-          SDKM="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           
-          # On accepte toutes les licences
-          yes | $SDKM --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+          # 2. Acceptation des licences et installation de build-tools
+          yes | "$SDKM_PATH" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+          yes | "$SDKM_PATH" --sdk_root="$SDK_ROOT" "build-tools;34.0.0" > /dev/null 2>&1
           
-          # On installe explicitement les build-tools stables
-          yes | $SDKM --sdk_root="$SDK_ROOT" "build-tools;34.0.0" > /dev/null 2>&1
-          
-          # Vérification que aidl est bien présent
+          # 3. Vérification que l'outil aidl est bien présent
           ls -l "$SDK_ROOT/build-tools/34.0.0/aidl"
-      # -----------------------------------------------------------
 
       - name: Compilation avec Buildozer
         run: |
