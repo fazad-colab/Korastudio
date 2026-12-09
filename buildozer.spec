@@ -30,7 +30,7 @@ android.accept_sdk_license = True
 
 
 android.release_artifact = apk
-android.sign = True
+android.sign = False
 android.debug = False
 android.filename = Korastudio-arm64-v8a.apk
 
