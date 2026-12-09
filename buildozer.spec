@@ -38,13 +38,13 @@ android.use_androidx = True
 android.enable_androidx = True
 android.gradle_dependencies = androidx.core:core:1.12.0,androidx.work:work-runtime:2.9.0,com.google.mlkit:text-recognition:16.0.1,com.google.android.gms:play-services-tasks:18.2.0
 # (str) Code Java ajouté à l'application : notifications en arrière-plan (WorkManager), voir java/org/fazad/rappels/
-android.add_src = java
+#android.add_src = java
 
 # CORRIGÉ: accolade fermée
 #android.add_gradle_configuration = configurations.all { resolutionStrategy { force 'androidx.core:core:1.12.0' } }
 
-android.p4a_branch = master
+p4a.branch = master
 
 [buildozer]
-log_level = 2
+log_level = 1
 warn_on_root = 0
