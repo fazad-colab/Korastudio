@@ -3,58 +3,27 @@ name: construire
 on:
   push:
     branches: [ principal, main, master ]
-  pull_request:
-    branches: [ principal, main, master ]
   workflow_dispatch:
 
 jobs:
   build:
-    name: Compilation de l'APK avec Buildozer
-    runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    name: Compilation de l'APK
+    runs-on: ubuntu-latest
+    container:
+      image: kivy/buildozer:latest  # L'environnement parfait, tout est préinstallé
+      options: --user root
 
     steps:
-      - name: Récupération du code source
+      - name: Récupération du code
         uses: actions/checkout@v4
 
-      - name: Configuration de Java 17
-        uses: actions/setup-java@v5
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Installation des dépendances système
+      - name: Compilation avec Buildozer
         run: |
-          sudo apt update
-          sudo apt install -y \
-            git zip unzip openjdk-17-jdk python3-pip \
-            autoconf libtool pkg-config zlib1g-dev \
-            libncurses5-dev libncursesw5-dev libtinfo5 \
-            cmake libffi-dev libssl-dev
+          # Lance la compilation
+          buildozer -v android debug
 
-      - name: Installation de Buildozer et Cython
-        run: |
-          pip install --upgrade pip
-          pip install buildozer cython==0.29.33
-
-      - name: Cache Buildozer
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.buildozer
-            .buildozer
-          key: buildozer-korastudio-arm64-v2-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
-          restore-keys: |
-            buildozer-korastudio-arm64-v2-${{ runner.os }}-
-
-      - name: Compilation de l'APK avec Buildozer
-        run: |
-          # Redirection de l'erreur 'Broken pipe' de 'yes' vers /dev/null
-          yes 2>/dev/null | buildozer -v android debug
-
-      - name: Téléversement de l'APK dans les artefacts
+      - name: Sauvegarde de l'APK
         uses: actions/upload-artifact@v4
         with:
-          name: KoraStudio-arm64-v8a-APK
+          name: KoraStudio-APK
           path: bin/*.apk
-          retention-days: 30
