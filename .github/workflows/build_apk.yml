@@ -35,7 +35,15 @@ jobs:
             build-essential git zip unzip wget \
             autoconf libtool pkg-config zlib1g-dev \
             libncurses5-dev libncursesw5-dev libtinfo6 \
-            cmake libffi-dev libssl-dev automake gettext
+            cmake libffi-dev libssl-dev automake gettext \
+            ffmpeg libsdl2-dev libsdl2-image-dev libsdl2-mixer-dev \
+            libsdl2-ttf-dev libportmidi-dev libswscale-dev \
+            libavformat-dev libavcodec-dev libunwind-dev \
+            libsqlite3-dev sqlite3 bzip2 libbz2-dev openssl \
+            libgdbm-dev libgdbm-compat-dev liblzma-dev \
+            libreadline-dev uuid-dev libgstreamer1.0-0 \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            libltdl-dev
 
       - name: Installation de Buildozer, Cython et Virtualenv
         run: |
@@ -48,9 +56,10 @@ jobs:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-korastudio-arm64-v5-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+          # Le cache passe en v7 pour forcer une reconstruction propre avec les nouvelles dépendances
+          key: buildozer-korastudio-arm64-v7-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            buildozer-korastudio-arm64-v5-${{ runner.os }}-
+            buildozer-korastudio-arm64-v7-${{ runner.os }}-
 
       - name: Préparation du SDK Android (cmdline-tools & build-tools 34.0.0)
         run: |
@@ -75,6 +84,6 @@ jobs:
       - name: Téléversement de l'APK dans les artefacts
         uses: actions/upload-artifact@v4
         with:
-          name: KoraStudio-v2.0.0-arm64-v8a-APK
+          name: KoraStudio-arm64-v8a-APK
           path: bin/*.apk
           retention-days: 30
