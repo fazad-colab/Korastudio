@@ -1,4 +1,4 @@
-name: construire
+name: Build APK Korastudio
 
 on:
   push:
@@ -7,38 +7,61 @@ on:
 
 jobs:
   build:
-    name: Compilation de l'APK
-    runs-on: ubuntu-latest
-    container:
-      image: kivy/buildozer:latest
-      options: --user root
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
 
     steps:
-      - name: Récupération du code
-        uses: actions/checkout@v4
-
-      - name: Préparation du SDK et build-tools 34.0.0
-        run: |
-          SDK_DIR="/github/home/.buildozer/android/platform/android-sdk"
-          mkdir -p "$SDK_DIR"
-
-          if [ ! -f "$SDK_DIR/tools/bin/sdkmanager" ]; then
-            apt-get update && apt-get install -y wget unzip
-            wget -q https://dl.google.com/android/repository/commandlinetools-linux-6514223_latest.zip -O /tmp/cmdtools.zip
-            unzip -qo /tmp/cmdtools.zip -d "$SDK_DIR"
-          fi
-
-          yes | "$SDK_DIR/tools/bin/sdkmanager" --sdk_root="$SDK_DIR" --licenses > /dev/null 2>&1 || true
-          yes | "$SDK_DIR/tools/bin/sdkmanager" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
-
-      - name: Compilation avec Buildozer
-        env:
-          CMAKE_ARGS: "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
-        run: |
-          yes | buildozer -v android debug
-
-      - name: Sauvegarde de l'APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: KoraStudio-v1.0.0-APK
-          path: bin/*.apk
+        -uses: actions/checkout@v4
+        - uses: actions/setup-java@v5
+          with:
+            distribution: 'temurin'
+            java-version: '17'
+            
+        - name: Install deps
+          run: sudo apt update && sudo apt install -y git zip unzip openjdk-17-jdk python3-pip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev      
+      
+         - name: Install Buildozer
+          run: pip install buildozer cython==0.29.33
+         
+         - name: Cache Buildozer
+          uses: actions/cache@v4
+          with:
+          	path: |
+          	  ~/.buildozer
+          	  .buildozer
+          	key: buildozer-cache-arm64-v8a-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+          restore-keys: |
+            buildozer-cache-arm64-v8a-${{ runner.os }}
+            
+    - name: Pre-build to download SDK/NDK
+      run: yes | buildozer android debug || true
+     
+     - name: Decode Keystore
+       run: echo "${{ secrets.KORASTUDIO_KEYSTORE_BASE64 }}" | base64 -d > ma-cle-de-developpement.keystore
+      
+     - name: Build APK Release Unsigned
+       run: buildozer android release
+      
+     - name: Vérifier le Keystore
+       run: |
+         keytool -list -v -keystore ma-cle-de-developpement.keystore -storepass ${{ secrets.KORASTUDIO_KEYSTORE_PASSWORD }}
+         
+    - name: Signer et Aligner APK avec apksigner
+      run: |
+        ls bin/
+        cp bin/*-release-unsigned.apk app-unsigned.apk
+        
+    ${ANDROID_SDK_ROOT}/build-tools/34.0.0/apksigner sign \
+        --ks korastudio-release.keystore \
+        --ks-Korastudio-key \
+        --ks-pass pass:${{ secrets.KORASTUDIO_KEYSTORE_PASSWORD }} \
+        --key-pass pass:${{ secrets.KORASTUDIO_KEYSTORE_PASSWORD }} \
+        --out bin/quizapp_comores-v${{ github.run_number }}-signed.apk \
+        app-unsigned.apk
+        ${ANDROID_SDK_ROOT}/build-tools/34.0.0/apksigner verify bin/*-signed.apk
+        
+    - name: Upload APK Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: Korastudio-v${{ github.run_number }}-arm64-v8a-signed
+        path: bin/*-signed.apk
