@@ -31,10 +31,15 @@ jobs:
             .buildozer
           key: buildozer-cache-arm64-v8a-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            buildozer-cache-arm64-v8a-${{ runner.os }}-
+            buildozer-cache-arm64-v8a-${{ runner.os }}
 
       - name: Pre-build to download SDK/NDK
         run: yes | buildozer android debug || true
+
+      - name: Install SDK 34 and Build-Tools 34.0.0
+        run: |
+          SDK_DIR="$HOME/.buildozer/android/platform/android-sdk"
+          yes | "$SDK_DIR/tools/bin/sdkmanager" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0" || true
 
       - name: Decode Keystore
         run: echo "${{ secrets.KORASTUDIO_KEYSTORE_BASE64 }}" | base64 -d > korastudio-release.keystore
