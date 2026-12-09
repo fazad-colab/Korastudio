@@ -42,25 +42,14 @@ android.permissions = READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,READ_MEDIA_IM
 # (int) API Android cible (Android 14 / API 34 requis par Google Play)
 android.api = 34
 
-# (int) API Android minimale (Android 7.0+)
+# (int) API Android minimale (Android 7.0+) - Corrige les erreurs preadv/pwritev
 android.minapi = 24
 
-# (str) Version du NDK Android
-android.ndk = 25b
-
-# (int) Forcer le NDK à utiliser l'API 24 pour éviter les erreurs preadv/pwritev
-android.ndk_api = 24
-
-# (str) Versions SDK et Build-Tools fixes
-android.sdk_tools_version = 11076708
-android.build_tools_version = 34.0.0
-android.add_build_tools = 34.0.0
-
-# (bool) Accepter automatiquement les licences du SDK Android
-android.accept_sdk_license = True
+# (str) Version du NDK Android (Version utilisee par MonQuizKivy)
+android.ndk = 28c
 
 # (list) Architectures cibles (arm64-v8a uniquement pour un APK leger et moderne)
-android.archs = arm64-v8a
+android.arch = arm64-v8a
 
 # (bool) Autoriser la sauvegarde automatique Android
 android.allow_backup = True
@@ -68,7 +57,7 @@ android.allow_backup = True
 # (str) Branche python-for-android
 p4a.branch = master
 
-# (str) Format de sortie : uniquement APK (suppression du AAB)
+# (str) Format de sortie : uniquement APK
 android.release_artifact = apk
 android.debug_artifact = apk
 
