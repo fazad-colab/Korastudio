@@ -10,7 +10,7 @@ jobs:
     name: Compilation de l'APK
     runs-on: ubuntu-latest
     container:
-      image: kivy/buildozer:latest  # L'environnement parfait, tout est préinstallé
+      image: kivy/buildozer:latest
       options: --user root
 
     steps:
@@ -19,8 +19,8 @@ jobs:
 
       - name: Compilation avec Buildozer
         run: |
-          # Lance la compilation
-          buildozer -v android debug
+          # On accepte les licences au cas où, puis on lance le build
+          yes | buildozer -v android debug
 
       - name: Sauvegarde de l'APK
         uses: actions/upload-artifact@v4
