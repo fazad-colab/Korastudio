@@ -23,32 +23,19 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Configuration de Python 3.10
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.10'
-
       - name: Installation des dépendances système
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential git zip unzip wget \
+          sudo apt update
+          sudo apt install -y \
+            git zip unzip openjdk-17-jdk python3-pip \
             autoconf libtool pkg-config zlib1g-dev \
-            libncurses5-dev libncursesw5-dev libtinfo6 \
-            cmake libffi-dev libssl-dev automake gettext \
-            ffmpeg libsdl2-dev libsdl2-image-dev libsdl2-mixer-dev \
-            libsdl2-ttf-dev libportmidi-dev libswscale-dev \
-            libavformat-dev libavcodec-dev libunwind-dev \
-            libsqlite3-dev sqlite3 bzip2 libbz2-dev openssl \
-            libgdbm-dev libgdbm-compat-dev liblzma-dev \
-            libreadline-dev uuid-dev libgstreamer1.0-0 \
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            libltdl-dev
+            libncurses5-dev libncursesw5-dev libtinfo5 \
+            cmake libffi-dev libssl-dev
 
-      - name: Installation de Buildozer, Cython et Virtualenv
+      - name: Installation de Buildozer et Cython
         run: |
-          pip install --upgrade pip setuptools wheel
-          pip install buildozer cython==0.29.33 virtualenv
+          pip install --upgrade pip
+          pip install buildozer cython==0.29.33
 
       - name: Cache Buildozer
         uses: actions/cache@v4
@@ -56,30 +43,14 @@ jobs:
           path: |
             ~/.buildozer
             .buildozer
-          # Le cache passe en v7 pour forcer une reconstruction propre avec les nouvelles dépendances
-          key: buildozer-korastudio-arm64-v7-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+          key: buildozer-korastudio-arm64-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            buildozer-korastudio-arm64-v7-${{ runner.os }}-
-
-      - name: Préparation du SDK Android (cmdline-tools & build-tools 34.0.0)
-        run: |
-          SDK_DIR="$HOME/.buildozer/android/platform/android-sdk"
-          mkdir -p "$SDK_DIR/cmdline-tools"
-          if [ ! -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
-            wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/cmdtools.zip
-            unzip -qo /tmp/cmdtools.zip -d /tmp/cmdtools
-            rm -rf "$SDK_DIR/cmdline-tools/latest"
-            mv /tmp/cmdtools/cmdline-tools "$SDK_DIR/cmdline-tools/latest"
-          fi
-          # Création du lien symbolique pour que Buildozer trouve sdkmanager dans tools/bin
-          if [ ! -e "$SDK_DIR/tools" ]; then
-            ln -s "$SDK_DIR/cmdline-tools/latest" "$SDK_DIR/tools"
-          fi
-          yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" --licenses > /dev/null || true
-          yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+            buildozer-korastudio-arm64-${{ runner.os }}-
 
       - name: Compilation de l'APK avec Buildozer
-        run: buildozer -v android debug
+        run: |
+          # Le 'yes |' accepte automatiquement les licences Android lors du premier téléchargement
+          yes | buildozer -v android debug
 
       - name: Téléversement de l'APK dans les artefacts
         uses: actions/upload-artifact@v4
