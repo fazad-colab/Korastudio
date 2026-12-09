@@ -23,11 +23,19 @@ fullscreen = 0
 
 android.permissions = READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,READ_MEDIA_IMAGES,READ_MEDIA_VIDEO,READ_MEDIA_AUDIO
 
-# Configuration Android stricte pour éviter les erreurs de compilation
+# --- CORRECTION DE L'ERREUR "AIDL NOT FOUND" ---
 android.api = 34
 android.minapi = 24
 android.ndk = 25b
 android.ndk_api = 24
+
+# ✅ On force une version stable des build-tools
+android.build_tools_version = 34.0.0 
+
+# ✅ On interdit à Buildozer de mettre à jour le SDK (la cause de l'erreur)
+android.skip_update = True
+# ------------------------------------------------
+
 android.archs = arm64-v8a
 android.accept_sdk_license = True
 android.allow_backup = True
