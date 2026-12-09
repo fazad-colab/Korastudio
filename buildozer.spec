@@ -29,7 +29,7 @@ android.accept_sdk_license = True
 android.allow_backup = True
 
 android.skip_update = False
-p4a.branch = v2024.01.21
+p4a.branch = master 
 
 android.release_artifact = apk
 android.debug_artifact = apk
