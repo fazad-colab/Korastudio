@@ -1,82 +1,80 @@
-[app]
+name: construire
 
-# (str) Titre de l'application
-title = KoraStudio
+on:
+  push:
+    branches: [ principal, main, master ]
+  pull_request:
+    branches: [ principal, main, master ]
+  workflow_dispatch:
 
-# (str) Nom du package
-package.name = korastudio
+jobs:
+  build:
+    name: Compilation de l'APK avec Buildozer
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
 
-# (str) Domaine du package (inverse, lie a Omnimath.dev)
-package.domain = dev.omnimath
+    steps:
+      - name: Récupération du code source
+        uses: actions/checkout@v4
 
-# (str) Repertoire contenant main.py
-source.dir = .
+      - name: Configuration de Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
 
-# (list) Extensions de fichiers a inclure dans l'APK
-source.include_exts = py,png,jpg,jpeg,webp,kv,atlas,ttf,json
+      - name: Configuration de Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
 
-# (list) Fichiers ou dossiers a exclure du build
-source.exclude_exts = spec,md,yml,txt
-source.exclude_dirs = tests,bin,.buildozer,.github,__pycache__
+      - name: Installation des dépendances système
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git zip unzip wget \
+            autoconf libtool pkg-config zlib1g-dev \
+            libncurses5-dev libncursesw5-dev libtinfo6 \
+            cmake libffi-dev libssl-dev automake gettext
 
-# (str) Version de l'application (alignee sur OMNIMATH_META)
-version = 1.0.0
+      - name: Installation de Buildozer et Cython
+        run: |
+          pip install --upgrade pip
+          pip install buildozer cython==0.29.33
 
-# (list) Dependances Python requises
-# Note : fpdf2 est requis pour l'onglet Notes PDF ; Pillow pour le moteur image
-requirements = python3,kivy==2.3.0,pillow,fpdf2
+      - name: Cache Buildozer
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.buildozer
+            .buildozer
+          key: buildozer-korastudio-arm64-v4-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+          restore-keys: |
+            buildozer-korastudio-arm64-v4-${{ runner.os }}-
 
-# (str) Icone et ecran de demarrage (places dans le dossier racine)
-icon.filename = %(source.dir)s/logo.png
-presplash.filename = %(source.dir)s/logo.png
+      - name: Préparation du SDK Android (cmdline-tools & build-tools 34.0.0)
+        run: |
+          SDK_DIR="$HOME/.buildozer/android/platform/android-sdk"
+          mkdir -p "$SDK_DIR/cmdline-tools"
+          if [ ! -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
+            wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/cmdtools.zip
+            unzip -qo /tmp/cmdtools.zip -d /tmp/cmdtools
+            rm -rf "$SDK_DIR/cmdline-tools/latest"
+            mv /tmp/cmdtools/cmdline-tools "$SDK_DIR/cmdline-tools/latest"
+          fi
+          # Création du lien symbolique pour que Buildozer trouve sdkmanager dans tools/bin
+          if [ ! -e "$SDK_DIR/tools" ]; then
+            ln -s "$SDK_DIR/cmdline-tools/latest" "$SDK_DIR/tools"
+          fi
+          yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" --licenses > /dev/null || true
+          yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
-# (str) Orientation de l'ecran (portrait, landscape ou all)
-orientation = portrait
+      - name: Compilation de l'APK avec Buildozer
+        run: buildozer -v android debug
 
-# (bool) Mode plein ecran (0 = afficher la barre de statut Android)
-fullscreen = 0
-
-# (list) Permissions Android requises par KoraStudio
-android.permissions = READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,READ_MEDIA_IMAGES,READ_MEDIA_VIDEO,READ_MEDIA_AUDIO
-
-# (int) API Android cible (Android 14 / API 34 requis par Google Play)
-android.api = 34
-
-# (int) API Android minimale (Android 6.0+)
-android.minapi = 23
-
-# (str) Version du NDK Android
-android.ndk = 25b
-
-# (str) Versions SDK et Build-Tools fixes (evite build-tools;38.0.0rc1 et l'erreur aidl)
-android.sdk_tools_version = 11076708
-android.build_tools_version = 34.0.0
-android.add_build_tools = 34.0.0
-
-# (bool) Accepter automatiquement les licences du SDK Android
-android.accept_sdk_license = True
-
-# (list) Architectures cibles (arm64-v8a uniquement pour un APK leger et moderne)
-android.archs = arm64-v8a
-
-# (bool) Autoriser la sauvegarde automatique Android
-android.allow_backup = True
-
-# (str) Branche python-for-android
-p4a.branch = master
-
-# (str) Format de sortie en debug (apk) et en release (aab pour Play Store)
-android.release_artifact = aab
-android.debug_artifact = apk
-
-# (str) Niveau de log Buildozer (2 = detaille pour deboguer sur GitHub Actions)
-log_level = 2
-
-# (int) Afficher un avertissement si execute en root (0 = non)
-warn_on_root = 0
-
-[buildozer]
-
-# (int) Niveau de log global
-log_level = 2
-warn_on_root = 0
+      - name: Téléversement de l'APK dans les artefacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: KoraStudio-v2.0.0-arm64-v8a-APK
+          path: bin/*.apk
+          retention-days: 30
