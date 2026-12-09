@@ -1,19 +1,18 @@
 [app]
-
 title = KoraStudio
 package.name = korastudio
 package.domain = dev.omnimath
-
 source.dir = .
 source.include_exts = py,png,jpg,jpeg,webp,kv,atlas,ttf,json
+source.include_patterns = assets/*
 source.exclude_exts = spec,md,yml,txt
 source.exclude_dirs = tests,bin,.buildozer,.github,__pycache__
 
 version = 1.0.0
-requirements = python3,kivy==2.3.0,pillow,fpdf2
+requirements = python3,pillow,fpdf2,kivy,plyer@https://github.com/kivy/plyer/archive/master.zip,pillow,android,pyjnius,requests,urllib3,certifi,idna,chardet
 
-icon.filename = %(source.dir)s/assets/logo.png
-presplash.filename = %(source.dir)s/assets/logo.png
+icon.filename = assets/logo.png
+presplash.filename = assets/logo.png
 
 orientation = portrait
 fullscreen = 0
@@ -25,19 +24,23 @@ android.minapi = 24
 android.ndk = 25b
 android.ndk_api = 24
 android.archs = arm64-v8a
-android.accept_sdk_license = True
-android.allow_backup = True
-
-android.skip_update = False
-p4a.branch = master 
 
 android.release_artifact = apk
-android.debug_artifact = apk
+android.sign = True
+android.debug = False
+android.filename = Korastudio-arm64-v8a.apk
 
-log_level = 2
-warn_on_root = 0
+android.use_androidx = True
+android.enable_androidx = True
+android.gradle_dependencies = androidx.core:core:1.12.0,androidx.work:work-runtime:2.9.0,com.google.mlkit:text-recognition:16.0.1,com.google.android.gms:play-services-tasks:18.2.0
+# (str) Code Java ajouté à l'application : notifications en arrière-plan (WorkManager), voir java/org/fazad/rappels/
+android.add_src = java
+
+# CORRIGÉ: accolade fermée
+#android.add_gradle_configuration = configurations.all { resolutionStrategy { force 'androidx.core:core:1.12.0' } }
+
+android.p4a_branch = master
 
 [buildozer]
-
 log_level = 2
 warn_on_root = 0
