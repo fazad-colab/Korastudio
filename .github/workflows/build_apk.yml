@@ -17,10 +17,26 @@ jobs:
       - name: Récupération du code
         uses: actions/checkout@v4
 
+      # --- ÉTAPE AJOUTÉE : Installation manuelle de build-tools ---
+      - name: Installation de build-tools et acceptation des licences
+        run: |
+          # Localisation du sdkmanager dans l'image Docker
+          SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
+          SDKM="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          
+          # On accepte toutes les licences
+          yes | $SDKM --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+          
+          # On installe explicitement les build-tools stables
+          yes | $SDKM --sdk_root="$SDK_ROOT" "build-tools;34.0.0" > /dev/null 2>&1
+          
+          # Vérification que aidl est bien présent
+          ls -l "$SDK_ROOT/build-tools/34.0.0/aidl"
+      # -----------------------------------------------------------
+
       - name: Compilation avec Buildozer
         run: |
-          # On accepte les licences au cas où, puis on lance le build
-          yes | buildozer -v android debug
+          buildozer -v android debug
 
       - name: Sauvegarde de l'APK
         uses: actions/upload-artifact@v4
