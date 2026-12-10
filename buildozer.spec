@@ -46,5 +46,5 @@ android.gradle_dependencies = androidx.core:core:1.12.0,androidx.work:work-runti
 p4a.branch = master
 
 [buildozer]
-log_level = 1
+log_level = 2
 warn_on_root = 0
