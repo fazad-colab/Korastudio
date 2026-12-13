@@ -839,15 +839,30 @@ class KoraStudioApp(App):
 
         threading.Thread(target=tache, daemon=True).start()
 
+    def _module_partage(self):
+        """Charge partage_android ; sinon explique quoi faire au lieu de planter."""
+        try:
+            import partage_android
+            return partage_android
+        except ImportError:
+            popup_texte("Partage indisponible",
+                        "Le fichier partage_android.py est introuvable.\n\n"
+                        "Copiez-le dans le MÊME dossier que korastudio.py (et ajoutez-le aussi au dépôt GitHub "
+                        "pour qu'il soit dans l'APK), puis relancez l'application.")
+            return None
+
     def _partager(self, cle=None):
-        from partage_android import partager
-        self._lancer_partage(lambda f: partager(f, cle))
+        pa = self._module_partage()
+        if pa is not None:
+            self._lancer_partage(lambda f: pa.partager(f, cle))
 
     def _enregistrer_telechargements(self):
-        from partage_android import publier_telechargements
+        pa = self._module_partage()
+        if pa is None:
+            return
 
         def faire(fichiers):
-            ok, msg = publier_telechargements(fichiers)
+            ok, msg = pa.publier_telechargements(fichiers)
             Clock.schedule_once(lambda dt: popup_texte("Téléchargements", msg))
             return True, msg
 
