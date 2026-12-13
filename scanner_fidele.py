@@ -1,0 +1,565 @@
+"""Scanner fidèle KoraStudio : copie propre d'un document photographié.
+
+Chaîne : redressement -> rognage de la page -> nettoyage en COULEUR (ombres, taches)
+-> lecture du texte hors ligne (ML Kit sur Android, Tesseract sinon) -> reconstruction.
+
+Mode « Texte retapé » : le texte d'origine est effacé de la page, puis réécrit en vrai texte
+PDF à la même position, avec la couleur et la taille mesurées. Logos, images, tableaux et
+mise en page restent ceux de la feuille. Les expressions mathématiques sont écrites en
+symboles (jamais en LaTeX), à la main si une police manuscrite est installée.
+
+100 % Pillow + fpdf2 : aucune dépendance supplémentaire obligatoire.
+"""
+import os
+import re
+import statistics
+import uuid
+from datetime import datetime
+from io import BytesIO
+from pathlib import Path
+
+from PIL import (Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageFont,
+                 ImageOps, ImageStat)
+
+from maths_manuscrit import en_symboles, ligne_est_maths, trouver_police
+from moteur_korastudio import (OMNIMATH_META, _diviser_par_fond, _unique, charger_ou_reparer_image, dossier_temp,
+                               encoder_image, enregistrer_log, generer_signature, nom_final,
+                               scanner_document_parfait)
+
+MODES_SCAN = ["Copie fidèle (couleurs)", "Texte retapé (vrai PDF)", "Noir & blanc net", "Niveaux de gris"]
+SORTIES_SCAN = ["PDF", "Images PNG", "Texte (.txt)"]
+PAGES_SCAN = ["A4", "Taille de la photo"]
+POLICES_SCAN = ["Auto (sans-serif)", "Serif (Times)", "Machine à écrire"]
+DESCRIPTIONS_MODES = {
+    MODES_SCAN[0]: "Garde couleurs, logos et mise en page ; efface ombres et taches. Le PDF reste consultable.",
+    MODES_SCAN[1]: "Réécrit le texte en vrai texte PDF, à la même place. Idéal pour réimprimer un sujet abîmé.",
+    MODES_SCAN[2]: "Texte noir sur fond blanc pur : le plus économique en encre.",
+    MODES_SCAN[3]: "Comme la copie fidèle, mais en niveaux de gris.",
+}
+
+
+# --------------------------------------------------------------------------- utilitaires image
+
+def _otsu(gris):
+    h = gris.histogram()
+    total = sum(h)
+    somme = sum(i * h[i] for i in range(256))
+    sb, wb, meilleur, seuil = 0.0, 0, -1.0, 128
+    for t in range(256):
+        wb += h[t]
+        if wb == 0:
+            continue
+        wf = total - wb
+        if wf == 0:
+            break
+        sb += t * h[t]
+        mb, mf = sb / wb, (somme - sb) / wf
+        var = wb * wf * (mb - mf) ** 2
+        if var > meilleur:
+            meilleur, seuil = var, t
+    return seuil
+
+
+def _eclairage_normalise(gris):
+    """Gris normalisé (fond blanc) pour analyser : fond estimé par dilatation puis flou."""
+    petit = gris.resize((max(1, gris.width // 4), max(1, gris.height // 4)), Image.Resampling.BOX)
+    fond = petit.filter(ImageFilter.MaxFilter(9)).filter(ImageFilter.GaussianBlur(3))
+    fond = fond.resize(gris.size, Image.Resampling.BILINEAR)
+    encre = ImageChops.subtract(fond, gris).point(lambda v: min(255, int(v * 1.3)))
+    return ImageChops.invert(encre)
+
+
+def _couleur_papier(im):
+    """Couleur médiane du pourtour (pour remplir les coins après rotation)."""
+    petit = im.convert("RGB")
+    petit.thumbnail((120, 120))
+    px = petit.load()
+    w, h = petit.size
+    bord = [px[x, 0] for x in range(w)] + [px[x, h - 1] for x in range(w)] + \
+           [px[0, y] for y in range(h)] + [px[w - 1, y] for y in range(h)]
+    return tuple(sorted(p[i] for p in bord)[len(bord) // 2] for i in range(3))
+
+
+def angle_inclinaison(im, plage=6.0, pas=0.5):
+    """Angle (degrés) qui remet les lignes de texte à l'horizontale, 0 si rien de net."""
+    g = ImageOps.grayscale(im)
+    g.thumbnail((520, 520))
+    g = _eclairage_normalise(g)
+    # zone centrale seulement : les bords (table, doigts, coins sombres) faussent la mesure
+    mx, my = int(g.width * 0.14), int(g.height * 0.14)
+    g = g.crop((mx, my, g.width - mx, g.height - my))
+    seuil = _otsu(g)
+    encre = g.point(lambda v: 255 if v < seuil else 0)
+    if ImageStat.Stat(encre).mean[0] < 1.0:
+        return 0.0
+    scores = {}
+    a = -plage
+    while a <= plage + 1e-9:
+        r = encre.rotate(a, resample=Image.Resampling.NEAREST)
+        col = r.resize((1, r.height), Image.Resampling.BOX)
+        scores[round(a, 2)] = ImageStat.Stat(col).var[0]
+        a += pas
+    meilleur = max(scores, key=scores.get)
+    if scores[meilleur] < scores.get(0.0, 0) * 1.05 or abs(meilleur) < 0.3:
+        return 0.0
+    return meilleur
+
+
+def redresser_page(im):
+    ang = angle_inclinaison(im)
+    if ang == 0.0:
+        return im
+    return im.convert("RGB").rotate(ang, resample=Image.Resampling.BICUBIC, expand=True,
+                                    fillcolor=_couleur_papier(im))
+
+
+def rogner_page(im):
+    """Coupe le décor autour de la feuille quand celle-ci est nettement plus claire."""
+    w, h = im.size
+    g = ImageOps.grayscale(im)
+    g.thumbnail((400, 400))
+    sw, sh = g.size
+    lisse = g.filter(ImageFilter.GaussianBlur(2))
+    seuil = _otsu(lisse)
+    masque = lisse.point(lambda v: 255 if v > seuil else 0).filter(ImageFilter.MinFilter(7))
+    boite = masque.getbbox()
+    if not boite:
+        return im
+    x1, y1, x2, y2 = boite
+    aire = (x2 - x1) * (y2 - y1) / float(sw * sh)
+    if aire < 0.25 or aire > 0.97:
+        return im
+    fx, fy = w / sw, h / sh
+    mx, my = int(w * 0.01), int(h * 0.01)
+    return im.crop((max(0, int(x1 * fx) - mx + 3 * int(fx)), max(0, int(y1 * fy) - my + 3 * int(fy)),
+                    min(w, int(x2 * fx) + mx - 3 * int(fx)), min(h, int(y2 * fy) + my - 3 * int(fy))))
+
+
+def nettoyer_couleur(im, ombres=True, taches=True, nettete=True):
+    """Copie propre EN COULEUR : fond blanc, ombres et taches effacées, encre préservée."""
+    rgb = im.convert("RGB")
+    if ombres:
+        canaux = []
+        for c in rgb.split():
+            petit = c.resize((max(1, c.width // 8), max(1, c.height // 8)), Image.Resampling.BOX)
+            fond = petit.filter(ImageFilter.MaxFilter(15)).filter(ImageFilter.GaussianBlur(4))
+            fond = fond.resize(c.size, Image.Resampling.BILINEAR)
+            canaux.append(_diviser_par_fond(c, fond))  # encre / fond : garde la vraie teinte dans l'ombre
+        rgb = Image.merge("RGB", canaux)
+    blanc = 215 if taches else 238
+    rgb = rgb.point(lambda v, b=blanc: 255 if v >= b else int(v * 255 / b))
+    rgb = ImageOps.autocontrast(rgb, cutoff=0.3)
+    if nettete:
+        rgb = rgb.filter(ImageFilter.UnsharpMask(radius=1.1, percent=110, threshold=2))
+    return rgb
+
+
+# --------------------------------------------------------------------------- lecture du texte (OCR hors ligne)
+
+def ocr_disponible():
+    """Nom du moteur de lecture utilisable, ou None."""
+    try:
+        from jnius import autoclass  # type: ignore
+        autoclass("com.google.mlkit.vision.text.TextRecognition")
+        autoclass("com.google.mlkit.vision.text.latin.TextRecognizerOptions")
+        return "ML Kit"
+    except Exception:
+        pass
+    try:
+        import pytesseract  # type: ignore
+        pytesseract.get_tesseract_version()
+        return "Tesseract"
+    except Exception:
+        return None
+
+
+def _ocr_mlkit(im):
+    from jnius import autoclass  # type: ignore
+    TextRecognition = autoclass("com.google.mlkit.vision.text.TextRecognition")
+    Options = autoclass("com.google.mlkit.vision.text.latin.TextRecognizerOptions")
+    InputImage = autoclass("com.google.mlkit.vision.common.InputImage")
+    Tasks = autoclass("com.google.android.gms.tasks.Tasks")
+    BitmapFactory = autoclass("android.graphics.BitmapFactory")
+    tmp = dossier_temp() / f"ocr_{uuid.uuid4().hex[:10]}.jpg"
+    try:
+        im.convert("RGB").save(tmp, format="JPEG", quality=92)
+        bmp = BitmapFactory.decodeFile(str(tmp))
+        reco = TextRecognition.getClient(Options.DEFAULT_OPTIONS)
+        # « await » est un mot réservé Python : on appelle la méthode Java par son nom
+        res = getattr(Tasks, "await")(reco.process(InputImage.fromBitmap(bmp, 0)))
+        lignes = []
+        blocs = res.getTextBlocks()
+        for i in range(blocs.size()):
+            lg = blocs.get(i).getLines()
+            for j in range(lg.size()):
+                ligne = lg.get(j)
+                r = ligne.getBoundingBox()
+                texte = str(ligne.getText()).strip()
+                if r is not None and texte and any(c.isalnum() for c in texte):
+                    lignes.append({"texte": texte, "boite": (int(r.left), int(r.top), int(r.right), int(r.bottom))})
+        bmp.recycle()
+        return lignes
+    finally:
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
+
+
+def _ocr_tesseract(im):
+    import pytesseract  # type: ignore
+    d = pytesseract.image_to_data(im.convert("RGB"), lang="fra+eng", output_type=pytesseract.Output.DICT)
+    groupes = {}
+    for i, mot in enumerate(d["text"]):
+        mot = (mot or "").strip()
+        if not mot:
+            continue
+        conf = float(d["conf"][i])
+        # un mot peu sûr est gardé s'il contient de vraies lettres (mieux vaut un mot douteux qu'un mot perdu) ;
+        # les symboles isolés (« @ | ») viennent presque toujours d'un logo ou d'un trait : on n'y touche pas
+        if conf < 0 or (conf < 40 and sum(c.isalnum() for c in mot) < 3):
+            continue
+        cle = (d["block_num"][i], d["par_num"][i], d["line_num"][i])
+        x, y, w, h = d["left"][i], d["top"][i], d["width"][i], d["height"][i]
+        g = groupes.setdefault(cle, {"mots": [], "b": [x, y, x + w, y + h]})
+        g["mots"].append(mot)
+        g["b"] = [min(g["b"][0], x), min(g["b"][1], y), max(g["b"][2], x + w), max(g["b"][3], y + h)]
+    return [{"texte": " ".join(g["mots"]), "boite": tuple(g["b"])} for g in groupes.values()
+            if any(c.isalnum() for c in " ".join(g["mots"]))]
+
+
+def lire_lignes(im, moteur=None):
+    """Lignes de texte [{texte, boite=(g,h,d,b)}] triées de haut en bas. [] si aucun moteur."""
+    moteur = moteur or ocr_disponible()
+    if moteur == "ML Kit":
+        lignes = _ocr_mlkit(im)
+    elif moteur == "Tesseract":
+        lignes = _ocr_tesseract(im)
+    else:
+        return []
+    return sorted(lignes, key=lambda l: (l["boite"][1], l["boite"][0]))
+
+
+# --------------------------------------------------------------------------- reconstruction
+
+def _luminance(c):
+    return 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+
+
+def _mesurer_ligne(im, boite):
+    """(couleur_fond, couleur_encre) mesurées dans la boîte de la ligne."""
+    x1, y1, x2, y2 = boite
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(im.width, x2), min(im.height, y2)
+    if x2 - x1 < 2 or y2 - y1 < 2:
+        return (255, 255, 255), (20, 20, 25)
+    zone = im.crop((x1, y1, x2, y2)).convert("RGB")
+    if zone.width * zone.height > 90_000:  # on ne réduit qu'en cas de très grande zone (les traits fins se diluent)
+        zone.thumbnail((900, 100))
+    px = sorted(zone.get_flattened_data() if hasattr(zone, "get_flattened_data") else zone.getdata(),
+                key=_luminance)
+    n = len(px)
+    if n == 0:
+        return (255, 255, 255), (0, 0, 0)
+    clair = px[int(n * 0.4):]
+    fond = tuple(sorted(p[i] for p in clair)[len(clair) // 2] for i in range(3))
+    sombre = px[:max(1, int(n * 0.04))]
+    encre = tuple(sorted(p[i] for p in sombre)[len(sombre) // 2] for i in range(3))
+    if _luminance(fond) - _luminance(encre) < 40:  # trop peu de contraste : encre foncée par défaut
+        encre = (20, 20, 25)
+    return fond, encre
+
+
+def _effacer_texte(im, lignes):
+    """Efface l'encre dans chaque ligne en gardant le fond local (logos et cadres restent)."""
+    out = im.convert("RGB").copy()
+    for l in lignes:
+        x1, y1, x2, y2 = l["boite"]
+        p = max(2, (y2 - y1) // 8)
+        b = (max(0, x1 - p), max(0, y1 - p), min(out.width, x2 + p), min(out.height, y2 + p))
+        if b[2] - b[0] < 2 or b[3] - b[1] < 2:
+            continue
+        zone = out.crop(b)
+        fond = l["fond"]
+        diff = ImageChops.difference(zone, Image.new("RGB", zone.size, fond))
+        r, g, bl = diff.split()
+        masque = ImageChops.lighter(ImageChops.lighter(r, g), bl).point(lambda v: 255 if v > 38 else 0)
+        masque = masque.filter(ImageFilter.MaxFilter(5))
+        out.paste(Image.new("RGB", zone.size, fond), b[:2], masque)
+    return out
+
+
+def analyser_lignes(im, lignes, maths_manuscrit=True, im_mesure=None):
+    """Ajoute à chaque ligne : fond, couleur, gras, maths, texte final."""
+    if not lignes:
+        return []
+    hauteurs = [l["boite"][3] - l["boite"][1] for l in lignes]
+    mediane = statistics.median(hauteurs)
+    res = []
+    for l in lignes:
+        x1, y1, x2, y2 = l["boite"]
+        x1, y1, x2, y2 = max(0, x1), max(0, y1), min(im.width, x2), min(im.height, y2)
+        if x2 - x1 < 2 or y2 - y1 < 2:
+            continue
+        l = dict(l, boite=(x1, y1, x2, y2))
+        fond, encre = _mesurer_ligne(im_mesure or im, l["boite"])
+        h = y2 - y1
+        maths = ligne_est_maths(l["texte"])
+        res.append(dict(l, fond=fond, couleur=encre, gras=h > mediane * 1.3 and not maths,
+                        maths=maths, manuscrit=bool(maths and maths_manuscrit),
+                        texte_final=en_symboles(l["texte"]) if maths else l["texte"]))
+    return res
+
+
+_RE_JAMBAGES = re.compile(r"[gjpqyQ,;()\[\]{}/|√∫∑]")
+
+
+def _decalage_base(texte, em):
+    """Distance entre le bas de la boîte et la ligne de base (jambages : g, p, q, y...)."""
+    return 0.2 * em if _RE_JAMBAGES.search(texte) else 0.0
+
+
+def _chemin_police(genre_base, gras, police_choisie):
+    famille = {"Serif (Times)": "serif", "Machine à écrire": "machine"}.get(police_choisie, "sans")
+    if famille == "machine":
+        return trouver_police("machine") or trouver_police("sans")
+    if gras:
+        return trouver_police(famille + "_gras") or trouver_police(famille)
+    return trouver_police(famille)
+
+
+def rendre_apercu(fond, lignes, police_choisie="Auto (sans-serif)"):
+    """Image de la page retapée (pour l'aperçu à l'écran)."""
+    out = fond.convert("RGB").copy()
+    d = ImageDraw.Draw(out)
+    cache = {}
+    for l in lignes:
+        x1, y1, x2, y2 = l["boite"]
+        h = max(6, y2 - y1)
+        chemin = (trouver_police("manuscrit") if l["manuscrit"] else None) or _chemin_police("", l["gras"], police_choisie)
+        taille_h = max(8, int(h * 0.92))
+
+        def police_de(t):
+            cle = (chemin, t)
+            if cle not in cache:
+                cache[cle] = ImageFont.truetype(chemin, t) if chemin else ImageFont.load_default(size=t)
+            return cache[cle]
+
+        try:
+            largeur = d.textlength(l["texte_final"], font=police_de(taille_h))
+            taille = taille_h
+            if largeur > 0:  # taille calée sur la largeur de la ligne, bornée par la hauteur mesurée
+                taille = int(max(taille_h * 0.75, min(taille_h * 1.5, taille_h * (x2 - x1) / largeur)))
+            d.text((x1, y2 - _decalage_base(l["texte_final"], taille)), l["texte_final"],
+                   font=police_de(max(8, taille)), fill=l["couleur"], anchor="ls")
+        except Exception:
+            continue
+    return out
+
+
+def preparer_page(im, opts, retour_mesure=False):
+    """Redresse, rogne et nettoie une photo. Retourne l'image propre (mode selon opts).
+
+    retour_mesure=True : retourne (image nette, image sans netteté) ; la 2e sert à mesurer les couleurs.
+    """
+    if im.width * im.height > 16_000_000:
+        im = im.copy()
+        im.thumbnail((4200, 4200), Image.Resampling.LANCZOS)
+    im = im.convert("RGB")
+    if opts.get("redresser", True):
+        im = redresser_page(im)
+    if opts.get("rogner", True):
+        im = rogner_page(im)
+    mode = opts.get("mode", MODES_SCAN[0])
+    if mode == MODES_SCAN[2]:
+        nb = scanner_document_parfait(im, True, opts.get("ombres", True), opts.get("taches", True))
+        return (nb, nb) if retour_mesure else nb
+    propre = nettoyer_couleur(im, opts.get("ombres", True), opts.get("taches", True), nettete=False)
+    if mode == MODES_SCAN[3]:
+        propre = ImageOps.grayscale(propre).convert("RGB")
+    net = propre.filter(ImageFilter.UnsharpMask(radius=1.1, percent=110, threshold=2))
+    return (net, propre) if retour_mesure else net
+
+
+def apercu_scan(chemin, opts, params=None):
+    """Aperçu de la première page (réduite pour rester rapide). Retourne une image PIL."""
+    params = params or {}
+    im, _ = charger_ou_reparer_image(chemin, params.get("reparation_auto_images", True))
+    im = im.copy()
+    im.thumbnail((1500, 1500), Image.Resampling.LANCZOS)
+    page, mesure = preparer_page(im, opts, True)
+    if opts.get("mode") == MODES_SCAN[1]:
+        lignes = analyser_lignes(page, lire_lignes(page), opts.get("maths", True), mesure)
+        if lignes:
+            return rendre_apercu(_effacer_texte(page, lignes), lignes, opts.get("police", POLICES_SCAN[0]))
+    return page
+
+
+# --------------------------------------------------------------------------- PDF
+
+def _ajouter_polices(pdf, police_choisie):
+    """Enregistre les polices dans le PDF. Retourne {clé: nom_de_famille}."""
+    noms = {}
+    for cle, chemin in (("n", _chemin_police("", False, police_choisie)),
+                        ("g", _chemin_police("", True, police_choisie)),
+                        ("m", trouver_police("manuscrit"))):
+        if not chemin:
+            continue
+        try:
+            fam = f"ks_{cle}"
+            pdf.add_font(fam, "", chemin)
+            noms[cle] = fam
+        except Exception:
+            pass
+    return noms
+
+
+def _jpeg(im, maxi=2600, q=88):
+    im = im.convert("RGB")
+    if max(im.size) > maxi:
+        im = im.copy()
+        im.thumbnail((maxi, maxi), Image.Resampling.LANCZOS)
+    t = BytesIO()
+    im.save(t, format="JPEG", quality=q, optimize=True)
+    t.seek(0)
+    return t
+
+
+def _dimension_page(im, format_page):
+    if format_page == "A4":
+        return 595.28, 841.89
+    return 595.28, 595.28 * im.height / im.width
+
+
+def _poser_page(pdf, page_im, lignes, noms, format_page, retaper, texte_cache):
+    pw, ph = _dimension_page(page_im, format_page)
+    pdf.add_page(format=(pw, ph))
+    w, h = page_im.size
+    s = min(pw / w, ph / h)
+    ox, oy = (pw - w * s) / 2, (ph - h * s) / 2
+    pdf.image(_jpeg(page_im), x=ox, y=oy, w=w * s, h=h * s, type="JPEG")
+    if not lignes or "n" not in noms:
+        return
+    for l in lignes:
+        x1, y1, x2, y2 = l["boite"]
+        hl = max(4, y2 - y1)
+        genre = "m" if (retaper and l["manuscrit"] and "m" in noms) else ("g" if (l["gras"] and "g" in noms) else "n")
+        taille_h = max(4.0, hl * s * 0.9)
+        texte = l["texte_final"] if retaper else l["texte"]
+        try:
+            pdf.set_font(noms[genre], size=taille_h)
+            largeur = pdf.get_string_width(texte)
+            cible = (x2 - x1) * s
+            taille, etire = taille_h, 100.0
+            if largeur > 0 and cible > 0:
+                # taille calée sur la largeur de la ligne, bornée par la hauteur mesurée ;
+                # le reste est absorbé par un léger étirement horizontal
+                taille = max(taille_h * 0.75, min(taille_h * 1.5, taille_h * cible / largeur))
+                pdf.set_font(noms[genre], size=taille)
+                largeur = pdf.get_string_width(texte)
+                etire = max(60.0, min(140.0, cible / largeur * 100.0)) if largeur > 0 else 100.0
+            try:
+                pdf.set_stretching(etire)
+            except Exception:
+                pass
+            x = ox + x1 * s
+            y = oy + y2 * s - _decalage_base(texte, taille)
+            pdf.set_text_color(*(l["couleur"] if retaper else (0, 0, 0)))
+            if retaper:
+                pdf.text(x, y, texte)
+            else:
+                with pdf.local_context(text_mode="INVISIBLE"):
+                    pdf.text(x, y, texte)
+        except Exception:
+            continue
+        finally:
+            try:
+                pdf.set_stretching(100)
+            except Exception:
+                pass
+
+
+def scanner_document(fichiers, opts, params, nom="document_scanne", progres=None):
+    """Traite les photos et écrit PDF, images ou texte.
+
+    opts : mode, sortie, page, redresser, rogner, ombres, taches, maths, texte_cache, police.
+    Retourne (chemins_créés, signature, résumé).
+    """
+    from fpdf import FPDF  # fpdf2
+
+    params = params or {}
+    signature = generer_signature("SCAN")
+    mode = opts.get("mode", MODES_SCAN[0])
+    sortie = opts.get("sortie", "PDF")
+    retaper = mode == MODES_SCAN[1]
+    moteur = ocr_disponible() if (retaper or sortie.startswith("Texte") or
+                                  (opts.get("texte_cache", True) and sortie == "PDF")) else None
+    notes = []
+    if retaper and not moteur:
+        notes.append("lecture du texte indisponible sur cet appareil : copie fidèle créée à la place")
+        retaper = False
+
+    dossier = Path(params.get("dossier_export") or "")
+    if not (dossier.is_dir() and os.access(dossier, os.W_OK)):
+        dossier = Path(fichiers[0]).parent
+
+    pages, textes = [], []
+    for i, chemin in enumerate(fichiers):
+        try:
+            im, _ = charger_ou_reparer_image(chemin, True)
+            page, mesure = preparer_page(im, opts, True)
+            lignes = []
+            if moteur:
+                try:
+                    lignes = analyser_lignes(page, lire_lignes(page, moteur), opts.get("maths", True), mesure)
+                except Exception as e:
+                    notes.append(f"{Path(chemin).name} : lecture du texte échouée ({e})")
+            if retaper and lignes:
+                fond = _effacer_texte(page, lignes)
+            else:
+                fond = page
+            pages.append((fond, lignes))
+            textes.append("\n".join(l["texte_final"] for l in lignes))
+        except Exception as e:
+            enregistrer_log(f"SCAN ECHEC {Path(chemin).name} : {e}")
+            notes.append(f"{Path(chemin).name} ignorée ({e})")
+        if progres:
+            progres(0.9 * (i + 1) / len(fichiers))
+    if not pages:
+        raise ValueError("Aucune image valide à traiter")
+
+    sorties = []
+    if sortie.startswith("Texte"):
+        if not moteur:
+            raise ValueError("Lecture du texte indisponible sur cet appareil (ML Kit ou Tesseract requis).")
+        out = _unique(dossier / nom_final(nom, ".txt"))
+        out.write_text("\n\n--- page suivante ---\n\n".join(textes) + f"\n\n{signature}\n", encoding="utf-8")
+        sorties.append(str(out))
+    elif sortie.startswith("Images"):
+        for k, (fond, _l) in enumerate(pages):
+            octets, _s = encoder_image(fond, "PNG", {}, signature, None)
+            out = _unique(dossier / nom_final(nom, ".png", k + 1, len(pages) + 1))
+            out.write_bytes(octets)
+            sorties.append(str(out))
+    else:
+        pdf = FPDF(unit="pt", format="A4")
+        pdf.set_auto_page_break(False)
+        pdf.set_creator(f"KoraStudio v{OMNIMATH_META['version']} (OmniMath)")
+        pdf.set_producer(f"KoraStudio v{OMNIMATH_META['version']}")
+        pdf.set_subject(signature)
+        pdf.set_keywords(f"KoraStudio,{signature}")
+        pdf.set_title(nom)
+        noms = _ajouter_polices(pdf, opts.get("police", POLICES_SCAN[0]))
+        for fond, lignes in pages:
+            _poser_page(pdf, fond, lignes, noms, opts.get("page", "A4"), retaper,
+                        bool(opts.get("texte_cache", True)))
+        out = _unique(dossier / nom_final(nom, ".pdf"))
+        pdf.output(str(out))
+        sorties.append(str(out))
+    if progres:
+        progres(1.0)
+    resume = f"{len(pages)} page(s) • {mode}" + (f" • lecture : {moteur}" if moteur else "")
+    if notes:
+        resume += "\n" + "\n".join(notes[:4])
+    enregistrer_log(f"SCAN {resume.splitlines()[0]} -> {sorties[0]} | {signature}")
+    return sorties, signature, resume

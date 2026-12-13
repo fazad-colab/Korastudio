@@ -36,16 +36,19 @@ from kivy.uix.switch import Switch
 from kivy.uix.textinput import TextInput
 
 from moteur_korastudio import (
-    COULEURS_RAPIDES, DEFAULT_CONFIG, EXT_IMAGES, EXT_MEDIA, FILTRES, FONDS_MODES, FORMATS_20,
+    COULEURS_RAPIDES, DEFAULT_CONFIG, EXT_IMAGES, EXT_MEDIA, FILTRES,scanner_document_parfait, photos_scannees_vers_pdf, FONDS_MODES, FORMATS_20,
     FORMATS_AUDIO, FORMATS_VIDEO, FREQUENCES, MODELES_PDF, SYMBOLES_MATHS, TAILLES_PRESET,
     charger_config, charger_ou_reparer_image, construire_resultat, convertir_media_hors_ligne,
-    couper_media, decouper_en_morceaux, detecter_format_reel, dimensions_finales, diagnostic_fond,
+    couper_media, decouper_en_morceaux, detecter_format_reel, dimensions_finales, diagnostic_fond, dossier_temp, photos_scannees_vers_pdf,
     definir_fond_utilisateur, duree_media, enregistrer_log, encoder_image, exporter_pdf_notes,
     extraire_images_video, ffmpeg_disponible, fmt_octets, fmt_temps, generer_signature, hex_vers_rgb,
     infos_fichier, lire_log, lire_signature, nom_final, nettoyer_temp, parse_temps, photos_vers_pdf,
     preparer_assets, reparer_image, retirer_fond_utilisateur, sauvegarder_config, sur_damier,
     traiter_image, vider_log, creer_collage, generer_pack_icones, images_vers_anime,
 )
+from maths_manuscrit import trouver_police
+from scanner_fidele import (DESCRIPTIONS_MODES, MODES_SCAN, PAGES_SCAN, POLICES_SCAN, SORTIES_SCAN,
+                            apercu_scan, ocr_disponible, scanner_document)
 from parametres_omnimath import (
     OMNIMATH_META, PARAMETRES_DEFAUT, charger_parametres_app, sauvegarder_parametres_app,
 )
@@ -55,7 +58,7 @@ from parametres_omnimath import (
 class T:
     """Palette courante ; appliquer_theme() la bascule clair / sombre."""
     BASE = (0.03, 0.02, 0.06, 1)
-    CARD = (0.07, 0.06, 0.12, 0.74)
+    CARD = (0.07, 0.06, 0.12, 0.50)
     INPUT = (0.05, 0.04, 0.08, 0.90)
     BTN = (0.18, 0.15, 0.28, 0.94)
     ACTIVE = (0.38, 0.22, 0.68, 0.97)
@@ -68,11 +71,11 @@ class T:
 
 def appliquer_theme(sombre):
     if sombre:
-        T.BASE, T.CARD, T.INPUT = (0.03, 0.02, 0.06, 1), (0.07, 0.06, 0.12, 0.74), (0.05, 0.04, 0.08, 0.90)
+        T.BASE, T.CARD, T.INPUT = (0.03, 0.02, 0.06, 1), (0.07, 0.06, 0.12, 0.50), (0.05, 0.04, 0.08, 0.90)
         T.BTN, T.ACTIVE = (0.18, 0.15, 0.28, 0.94), (0.38, 0.22, 0.68, 0.97)
         T.TEXT, T.MUTED, T.TIP = (0.96, 0.96, 0.99, 1), (0.78, 0.76, 0.86, 1), (0.95, 0.80, 0.35, 1)
     else:
-        T.BASE, T.CARD, T.INPUT = (0.94, 0.93, 0.98, 1), (1, 1, 1, 0.84), (1, 1, 1, 0.96)
+        T.BASE, T.CARD, T.INPUT = (0.94, 0.93, 0.98, 1), (1, 1, 1, 0.60), (1, 1, 1, 0.96)
         T.BTN, T.ACTIVE = (0.50, 0.40, 0.76, 0.96), (0.33, 0.17, 0.62, 0.98)
         T.TEXT, T.MUTED, T.TIP = (0.08, 0.07, 0.14, 1), (0.34, 0.32, 0.45, 1), (0.62, 0.38, 0.0, 1)
 
@@ -87,6 +90,14 @@ def _f(valeur, defaut):
 # --------------------------------------------------------------------------- astuces
 
 ASTUCES = {
+    "scanner": [
+        "Posez la feuille à plat, bien éclairée : KoraStudio redresse et rogne la page tout seul.",
+        "« Texte retapé » réécrit le sujet en vrai texte PDF : parfait avant de l'imprimer.",
+        "Les photos HEIC (iPhone, Samsung récents) sont acceptées comme les JPG et PNG.",
+        "Touchez Aperçu pour vérifier la première page avant de créer tout le document.",
+        "Les maths tapées (x^2, sqrt(x), pi) deviennent des symboles : x², √x, π.",
+        "Utilisez la flèche pour réordonner les pages avant de créer le PDF.",
+    ],
     "photo": [
         "Filtre « Document » : idéal pour photographier cahiers, tableaux et corrigés.",
         "Indiquez une taille cible en Ko pour envoyer vos photos légères sur WhatsApp.",
@@ -174,6 +185,39 @@ class Carte(BoxLayout):
 
     def _maj(self, *_):
         self._bg.pos, self._bg.size = self.pos, self.size
+
+
+class CarteRepliable(Carte):
+    """Carte dont le contenu se déplie au toucher : allège les écrans chargés."""
+
+    def __init__(self, titre="", ouverte=False, **kw):
+        super().__init__(titre="", **kw)
+        self._corps, self._ouverte, self._titre = [], bool(ouverte), titre
+        self._entete = BoutonPro(text="", bg=(0, 0, 0, 0.22), height=dp(40))
+        self._entete.halign, self._entete.valign = "left", "middle"
+        self._entete.bind(size=lambda w, s: setattr(w, "text_size", (s[0] - dp(12), s[1])),
+                          on_press=self.basculer)
+        self._maj_titre()
+        super().add_widget(self._entete)
+
+    def _maj_titre(self):
+        self._entete.text = ("-   " if self._ouverte else "+   ") + self._titre
+
+    def add_widget(self, widget, *a, **k):
+        if not hasattr(self, "_corps") or widget is getattr(self, "_entete", None):
+            return super().add_widget(widget, *a, **k)
+        self._corps.append(widget)
+        if self._ouverte:
+            super().add_widget(widget, *a, **k)
+
+    def basculer(self, *_):
+        self._ouverte = not self._ouverte
+        for w in self._corps:
+            if self._ouverte:
+                super().add_widget(w)
+            else:
+                self.remove_widget(w)
+        self._maj_titre()
 
 
 class BoutonPro(Button):
@@ -500,7 +544,8 @@ class KoraStudioApp(App):
         self.fichiers_photo = []
         self.index_apercu = 0
         self.fichier_media = None
-        self.onglet = "photo"
+        self.photos_scan = [] 
+        self.onglet = "scanner"
         self._occupe = False
         self._miniatures = {}
         self._ev_apercu = None
@@ -543,9 +588,13 @@ class KoraStudioApp(App):
             pass  # hors Android
 
     def _touche(self, _win, key, *_):
-        if key == 27 and self.onglet != "photo":  # bouton retour Android
-            self._changer_onglet("photo")
-            return True
+        if key == 27:  # bouton retour Android
+            if self.onglet == "reglages":
+                self._changer_onglet("outils")
+                return True
+            if self.onglet != "scanner":
+                self._changer_onglet("scanner")
+                return True
         return False
 
     def _construire_racine(self):
@@ -582,13 +631,14 @@ class KoraStudioApp(App):
         self.zone_ecran = BoxLayout()
         self.ecran_photo = self._ecran_photo()
         self.ecran_media = self._ecran_media()
+        self.ecran_scanner = self._ecran_scanner()
         self.ecran_pdf = self._ecran_pdf()
         self.ecran_outils = self._ecran_outils()
         self.ecran_reglages = self._ecran_reglages()
         racine.add_widget(self.zone_ecran)
 
         # ---- ruban d'astuces
-        self.bandeau = BoutonPro(text="", bg=(0, 0, 0, 0.35), height=dp(44), font_size="12sp", bold=False)
+        self.bandeau = BoutonPro(text="", bg=(0, 0, 0, 0.30), height=dp(34), font_size="11sp", bold=False)
         self.bandeau.color = T.TIP
         self.bandeau.halign = "left"
         self.bandeau.bind(size=lambda w, s: setattr(w, "text_size", (s[0] - dp(16), None)))
@@ -598,8 +648,8 @@ class KoraStudioApp(App):
         # ---- navigation du bas
         nav = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(5))
         self.nav_btns = {}
-        for cle, txt in (("photo", "Photos"), ("media", "Média"), ("pdf", "PDF"),
-                         ("outils", "Outils"), ("reglages", "Réglages")):
+        for cle, txt in (("scanner", "Scanner"), ("photo", "Photos"), ("media", "Média"),
+                         ("pdf", "Notes"), ("outils", "Plus")):
             b = BoutonPro(text=txt, font_size="12sp", height=dp(48))
             b.bind(on_press=lambda _b, k=cle: self._changer_onglet(k))
             self.nav_btns[cle] = b
@@ -668,11 +718,12 @@ class KoraStudioApp(App):
     def _changer_onglet(self, nom):
         self.onglet = nom
         self.zone_ecran.clear_widgets()
+        actif = "outils" if nom == "reglages" else nom
         for k, b in self.nav_btns.items():
-            b.set_bg(T.ACTIVE if k == nom else T.BTN)
+            b.set_bg(T.ACTIVE if k == actif else T.BTN)
         self.zone_ecran.add_widget({
-            "photo": self.ecran_photo, "media": self.ecran_media, "pdf": self.ecran_pdf,
-            "outils": self.ecran_outils, "reglages": self.ecran_reglages}[nom])
+            "scanner": self.ecran_scanner, "photo": self.ecran_photo, "media": self.ecran_media,
+            "pdf": self.ecran_pdf, "outils": self.ecran_outils, "reglages": self.ecran_reglages}[nom])
         self._astuce_suivante()
 
     def _astuce_suivante(self):
@@ -682,7 +733,7 @@ class KoraStudioApp(App):
             self.bandeau.opacity = 0
             return
         self.bandeau.opacity = 1
-        self.bandeau.height = dp(44)
+        self.bandeau.height = dp(34)
         self.bandeau.text = "Astuce : " + random.choice(ASTUCES.get(self.onglet, ASTUCES["photo"]))
 
     def _message(self, label, texte, couleur=None):
@@ -762,7 +813,7 @@ class KoraStudioApp(App):
         box.add_widget(c_v)
 
         # --- format & taille
-        c2 = Carte("Format et taille")
+        c2 = CarteRepliable("Format et taille", ouverte=True)
         self.sp_fmt = liste(cfg["format_cible"], FORMATS_20)
         c2.add_widget(ligne("Format (20 choix)", self.sp_fmt))
         self.sp_size = liste(cfg["taille_preset"], TAILLES_PRESET)
@@ -785,7 +836,7 @@ class KoraStudioApp(App):
         box.add_widget(c2)
 
         # --- fond
-        cf = Carte("Arrière-plan de la photo")
+        cf = CarteRepliable("Arrière-plan de la photo")
         self.sp_fond_mode = liste(cfg["fond_mode"], FONDS_MODES)
         cf.add_widget(ligne("Mode", self.sp_fond_mode))
         cf.add_widget(Texte(text="Supprimer le fond rend la photo transparente (PNG, WEBP). Fonctionne mieux sur un fond uni. "
@@ -812,7 +863,7 @@ class KoraStudioApp(App):
         box.add_widget(cf)
 
         # --- retouche
-        c3 = Carte("Retouche")
+        c3 = CarteRepliable("Retouche")
         self.sp_filtre = liste(cfg["filtre"], FILTRES)
         c3.add_widget(ligne("Filtre", self.sp_filtre))
         self.sp_rot = liste(cfg["rotation"], ["0", "90", "180", "270"])
@@ -854,7 +905,7 @@ class KoraStudioApp(App):
         box.add_widget(c3)
 
         # --- recadrage
-        c4 = Carte("Recadrage (% retiré de chaque bord)")
+        c4 = CarteRepliable("Recadrage (% retiré de chaque bord)")
         g = GridLayout(cols=4, spacing=dp(6), size_hint_y=None, height=dp(44))
         self.ti_crop_l = champ(cfg["crop_gauche"], "Gauche", input_filter="float")
         self.ti_crop_t = champ(cfg["crop_haut"], "Haut", input_filter="float")
@@ -946,6 +997,14 @@ class KoraStudioApp(App):
             "frames_mode": self.sp_freq.text, "frames_valeur": self.ti_freq_val.text.strip() or "1",
             "frames_format": self.sp_frames_fmt.text, "frames_largeur": self.sp_frames_larg.text,
         })
+        if hasattr(self, "sp_scan_mode"):
+            self.cfg.update({
+                "scan_mode": self.sp_scan_mode.text, "scan_sortie": self.sp_scan_sortie.text,
+                "scan_page": self.sp_scan_page.text, "scan_police": self.sp_scan_police.text,
+                "scan_redresser": bool(self.sw_scan_redresser.active), "scan_rogner": bool(self.sw_scan_rogner.active),
+                "scan_ombres": bool(self.sw_scan_ombres.active), "scan_taches": bool(self.sw_scan_taches.active),
+                "scan_maths": bool(self.sw_scan_maths.active), "scan_texte_cache": bool(self.sw_scan_cache.active),
+            })
         return self.cfg
 
     def _sauver_cfg(self):
@@ -1007,7 +1066,7 @@ class KoraStudioApp(App):
         return self._infos_cache[chemin]
 
     def _cle_calcul(self, chemin, cfg):
-        ignore = ("cut_", "frames_", "note_", "format_audio", "format_video", "morceaux")
+        ignore = ("cut_", "frames_", "note_", "scan_", "format_audio", "format_video", "morceaux")
         return (chemin, repr(sorted((k, v) for k, v in cfg.items() if not k.startswith(ignore))))
 
     def _planifier_apercu(self):
@@ -1322,7 +1381,7 @@ class KoraStudioApp(App):
         cc.add_widget(self.lbl_res_cut)
         box.add_widget(cc)
 
-        cv = Carte("Vidéo vers images")
+        cv = CarteRepliable("Vidéo vers images")
         cv.add_widget(Texte(text="Utilise le début et la fin ci-dessus. Idéal pour animer une application ou un jeu.",
                             color=T.MUTED, font_size="11sp"))
         self.sp_freq = liste(cfg["frames_mode"], FREQUENCES)
@@ -1482,9 +1541,100 @@ class KoraStudioApp(App):
 
         self._demander_nom("Nom du fichier converti", Path(fichier).stem, "." + fmt.lower(), False, suite)
 
-    # ------------------------------------------------------------ écran PDF
+    # ------------------------------------------------------ écran Scanner
+    def _ecran_scanner(self):
+        sv, box = scroll_box()
+        cfg = self.cfg
+
+        cs = Carte("Scanner de documents")
+        cs.add_widget(Texte(
+            text="Photographiez un sujet, un TD ou une feuille : KoraStudio redresse la page, efface ombres et "
+                 "taches, et recrée une copie propre, prête à imprimer.", color=T.MUTED, font_size="12sp"))
+        self.lbl_scan_nb = Texte(text="Aucune page ajoutée.", color=T.MUTED, font_size="13sp")
+        cs.add_widget(self.lbl_scan_nb)
+        rang = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(6))
+        b_cam = BoutonPro(text="Caméra", bg=T.ACTIVE)
+        b_cam.bind(on_press=self._prendre_photo_scan)
+        b_gal = BoutonPro(text="Galerie")
+        b_gal.bind(on_press=self._importer_scan_galerie)
+        b_vid = BoutonPro(text="Vider", bg=T.WARN, size_hint_x=0.5)
+        b_vid.bind(on_press=lambda *_: self._vider_scan())
+        for b in (b_cam, b_gal, b_vid):
+            rang.add_widget(b)
+        cs.add_widget(rang)
+        sv_liste = ScrollView(size_hint_y=None, height=dp(130), do_scroll_x=False, bar_width=dp(3))
+        self.liste_scan = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(4))
+        self.liste_scan.bind(minimum_height=self.liste_scan.setter("height"))
+        sv_liste.add_widget(self.liste_scan)
+        cs.add_widget(sv_liste)
+        box.add_widget(cs)
+
+        cm = Carte("Résultat voulu")
+        mode0 = cfg.get("scan_mode") if cfg.get("scan_mode") in MODES_SCAN else MODES_SCAN[0]
+        self.sp_scan_mode = liste(mode0, MODES_SCAN)
+        cm.add_widget(ligne("Mode", self.sp_scan_mode))
+        self.lbl_scan_mode = Texte(text=DESCRIPTIONS_MODES.get(mode0, ""), color=T.MUTED, font_size="11sp")
+        cm.add_widget(self.lbl_scan_mode)
+        self.sp_scan_mode.bind(text=lambda _w, v: setattr(self.lbl_scan_mode, "text", DESCRIPTIONS_MODES.get(v, "")))
+        s0 = cfg.get("scan_sortie") if cfg.get("scan_sortie") in SORTIES_SCAN else SORTIES_SCAN[0]
+        self.sp_scan_sortie = liste(s0, SORTIES_SCAN)
+        cm.add_widget(ligne("Fichier créé", self.sp_scan_sortie))
+        p0 = cfg.get("scan_page") if cfg.get("scan_page") in PAGES_SCAN else PAGES_SCAN[0]
+        self.sp_scan_page = liste(p0, PAGES_SCAN)
+        cm.add_widget(ligne("Format de page", self.sp_scan_page))
+        try:
+            moteur = ocr_disponible()
+        except Exception:
+            moteur = None
+        cm.add_widget(Texte(
+            text=(f"Lecture du texte hors ligne : {moteur}." if moteur else
+                  "Lecture du texte indisponible sur cet appareil : « Texte retapé » et l'export texte "
+                  "demandent ML Kit (Android) ou Tesseract. La copie fidèle fonctionne partout."),
+            color=T.OK if moteur else T.TIP, font_size="11sp"))
+        box.add_widget(cm)
+
+        ca = CarteRepliable("Options avancées")
+        f0 = cfg.get("scan_police") if cfg.get("scan_police") in POLICES_SCAN else POLICES_SCAN[0]
+        self.sp_scan_police = liste(f0, POLICES_SCAN)
+        ca.add_widget(ligne("Police du texte retapé", self.sp_scan_police))
+        r, self.sw_scan_redresser = ligne_switch("Redresser la page automatiquement", cfg.get("scan_redresser", True))
+        ca.add_widget(r)
+        r, self.sw_scan_rogner = ligne_switch("Rogner autour de la feuille", cfg.get("scan_rogner", True))
+        ca.add_widget(r)
+        r, self.sw_scan_ombres = ligne_switch("Supprimer les ombres", cfg.get("scan_ombres", True))
+        ca.add_widget(r)
+        r, self.sw_scan_taches = ligne_switch("Effacer les taches claires", cfg.get("scan_taches", True))
+        ca.add_widget(r)
+        r, self.sw_scan_maths = ligne_switch("Maths en symboles, écriture manuscrite", cfg.get("scan_maths", True))
+        ca.add_widget(r)
+        ca.add_widget(Texte(text="Pour l'écriture à la main, déposez une police libre (Caveat, Kalam...) dans "
+                                 "assets/fonts. Sans elle, les maths sont écrites avec la police du document.",
+                            color=T.MUTED, font_size="11sp"))
+        r, self.sw_scan_cache = ligne_switch("PDF consultable (texte invisible sous l'image)", cfg.get("scan_texte_cache", True))
+        ca.add_widget(r)
+        box.add_widget(ca)
+
+        cg = Carte("")
+        b_ap = BoutonPro(text="Aperçu de la page 1")
+        b_ap.bind(on_press=self._apercu_scan)
+        cg.add_widget(b_ap)
+        b_go = BoutonPro(text="CRÉER LE DOCUMENT PROPRE ET SIGNÉ", bg=T.OK)
+        b_go.bind(on_press=self._exporter_scan_pdf)
+        cg.add_widget(b_go)
+        self.pb_scan = ProgressBar(max=1, value=0, size_hint_y=None, height=dp(8))
+        cg.add_widget(self.pb_scan)
+        self.lbl_res_scan = Texte(text="", color=T.MUTED, font_size="12sp")
+        cg.add_widget(self.lbl_res_scan)
+        box.add_widget(cg)
+
+        self._maj_liste_scan()
+        return sv
+
+    # ------------------------------------------------------ écran PDF
     def _ecran_pdf(self):
         sv, box = scroll_box()
+
+    # ===== Ancienne section : Notes et formules en PDF (inchangée) =====
         c = Carte("Notes et formules en PDF")
         self.ti_pdf_nom = champ(self.cfg["note_pdf_nom"], "Nom du fichier")
         c.add_widget(ligne("Nom du PDF", self.ti_pdf_nom))
@@ -1496,7 +1646,7 @@ class KoraStudioApp(App):
         self.sp_modele.bind(text=self._appliquer_modele)
         c.add_widget(ligne("Modèle", self.sp_modele))
 
-        c.add_widget(Texte(text="Symboles mathématiques", color=T.MUTED, font_size="12sp"))
+        c.add_widget(Texte(text="Symboles mathématiques (Manuscrits)", color=T.MUTED, font_size="12sp"))
         grille = GridLayout(cols=8, spacing=dp(4), size_hint_y=None, height=dp(40) * 3 + dp(8))
         for s in SYMBOLES_MATHS:
             b = BoutonPro(text=s, height=dp(40), font_size="16sp")
@@ -1504,15 +1654,16 @@ class KoraStudioApp(App):
             grille.add_widget(b)
         c.add_widget(grille)
 
-        self.ti_pdf_texte = champ(self.cfg["note_pdf_texte"], "Écrivez ou collez vos notes et formules ici…",
-                                  multiline=True, size_hint_y=None, height=dp(240))
+        r, self.sw_pdf_maths = ligne_switch("Maths manuscrites (x^2 devient x²)", True)
+        c.add_widget(r)
+        self.ti_pdf_texte = champ(self.cfg["note_pdf_texte"], "Écrivez vos notes ici…", multiline=True, size_hint_y=None, height=dp(200))
         self.lbl_compteur = Texte(text="", color=T.MUTED, font_size="12sp")
         self.ti_pdf_texte.bind(text=self._maj_compteur)
         c.add_widget(self.ti_pdf_texte)
         c.add_widget(self.lbl_compteur)
         self._maj_compteur()
 
-        b_pdf = BoutonPro(text="Exporter le PDF", bg=T.OK)
+        b_pdf = BoutonPro(text="Exporter les notes", bg=(0.4, 0.4, 0.6, 1))
         b_pdf.bind(on_press=self._exporter_pdf)
         b_clr = BoutonPro(text="Effacer le texte", bg=T.WARN, height=dp(40))
         b_clr.bind(on_press=lambda *_: setattr(self.ti_pdf_texte, "text", ""))
@@ -1522,7 +1673,6 @@ class KoraStudioApp(App):
         c.add_widget(self.lbl_res_pdf)
         box.add_widget(c)
         return sv
-
     def _appliquer_modele(self, _sp, valeur):
         if valeur in MODELES_PDF:
             actuel = self.ti_pdf_texte.text
@@ -1537,11 +1687,12 @@ class KoraStudioApp(App):
         self._demander_nom("Nom du PDF", self.ti_pdf_nom.text.strip() or "notes", ".pdf", False, self._faire_pdf)
 
     def _faire_pdf(self, nom):
-        police = resource_find("data/fonts/Roboto-Regular.ttf")
+        police = trouver_police("sans") or resource_find("data/fonts/Roboto-Regular.ttf")
         try:
             out, sig = exporter_pdf_notes(
                 self.ti_pdf_titre.text, self.ti_pdf_texte.text, nom or self.ti_pdf_nom.text,
-                self.sp_pdf_taille.text, self.params_app, police)
+                self.sp_pdf_taille.text, self.params_app, police,
+                maths=bool(self.sw_pdf_maths.active), police_manuscrit=trouver_police("manuscrit"))
         except ImportError:
             self._message(self.lbl_res_pdf, "Module fpdf2 manquant : ajoutez « fpdf2 » aux requirements.", T.WARN)
             return
@@ -1553,10 +1704,167 @@ class KoraStudioApp(App):
         sauvegarder_config(self.cfg)
         self._message(self.lbl_res_pdf, f"PDF enregistré :\n{out}\nsignature {self._id_sig(sig)}", T.OK)
         enregistrer_log(f"PDF -> {out} | {sig}")
+        
+    # --- Méthodes du Scanner Pro ---
+
+    def _prendre_photo_scan(self, *_):
+        try:
+            from plyer import camera
+            chemin = str(dossier_temp() / f"scan_{random.randint(100000, 999999)}.jpg")
+            camera.take_picture(filename=chemin, on_complete=self._photo_scan_prise)
+        except ImportError:
+            self._message(self.lbl_res_scan, 
+                      "Pour utiliser la caméra, ajoutez 'plyer' à votre projet.\n"
+                      "En attendant, utilisez le bouton Galerie.", T.WARN)
+        except Exception as e:
+            self._message(self.lbl_res_scan, f"Caméra indisponible : {e}", T.WARN)
+
+    def _photo_scan_prise(self, chemin):
+        if chemin and os.path.isfile(chemin):
+            self.photos_scan.append(chemin)
+            self._maj_liste_scan()
+            self._message(self.lbl_res_scan, f"Photo capturée : {Path(chemin).name}", T.OK)
+
+    def _importer_scan_galerie(self, *_):
+    # EXT_IMAGES gère déjà .heic, .jpg, .jpeg, .png
+        SelecteurPopup("Choisir des photos", EXT_IMAGES, True, self._set_scan_photos, self._dernier_dossier).open()
+
+    def _set_scan_photos(self, chemins, dossier=None):
+        self._dernier_dossier = dossier or self._dernier_dossier
+        nouveaux = [c for c in chemins if c not in self.photos_scan]
+        self.photos_scan.extend(nouveaux)
+        self._maj_liste_scan()
+        if nouveaux:
+            self._message(self.lbl_res_scan, f"{len(nouveaux)} photo(s) ajoutée(s) à la file d'attente.", T.OK)
+
+    def _retirer_scan(self, index):
+        if 0 <= index < len(self.photos_scan):
+            self.photos_scan.pop(index)
+            self._maj_liste_scan()
+
+    def _monter_scan(self, index):
+        if 0 < index < len(self.photos_scan):
+            self.photos_scan[index - 1], self.photos_scan[index] = self.photos_scan[index], self.photos_scan[index - 1]
+            self._maj_liste_scan()
+
+    def _vider_scan(self):
+        self.photos_scan.clear()
+        self._maj_liste_scan()
+        self._message(self.lbl_res_scan, "File d'attente vidée.", T.MUTED)
+
+    def _maj_liste_scan(self):
+        if not hasattr(self, "liste_scan"):
+            return
+        self.liste_scan.clear_widgets()
+        if not self.photos_scan:
+            self.lbl_scan_nb.text = "Aucune page ajoutée."
+            return
+        self.lbl_scan_nb.text = f"{len(self.photos_scan)} page(s) prête(s) à être scannée(s)."
+        for i, chemin in enumerate(self.photos_scan):
+            row = BoxLayout(size_hint_y=None, height=dp(38), spacing=dp(4))
+            lbl = Label(text=f"{i+1}. {Path(chemin).name}", size_hint_x=0.7,
+                        color=T.TEXT, halign="left", valign="middle", font_size="12sp")
+            lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+            b_up = BoutonPro(text="↑", size_hint_x=0.15, height=dp(38), font_size="14sp")
+            b_up.bind(on_press=lambda _b, idx=i: self._monter_scan(idx))
+            b_x = BoutonPro(text="✕", bg=T.WARN, size_hint_x=0.15, height=dp(38), font_size="14sp")
+            b_x.bind(on_press=lambda _b, idx=i: self._retirer_scan(idx))
+            row.add_widget(lbl)
+            row.add_widget(b_up)
+            row.add_widget(b_x)
+            self.liste_scan.add_widget(row)
+
+    def _options_scan(self):
+        return {
+            "mode": self.sp_scan_mode.text, "sortie": self.sp_scan_sortie.text, "page": self.sp_scan_page.text,
+            "police": self.sp_scan_police.text, "redresser": bool(self.sw_scan_redresser.active),
+            "rogner": bool(self.sw_scan_rogner.active), "ombres": bool(self.sw_scan_ombres.active),
+            "taches": bool(self.sw_scan_taches.active), "maths": bool(self.sw_scan_maths.active),
+            "texte_cache": bool(self.sw_scan_cache.active),
+        }
+
+    def _apercu_scan(self, *_):
+        if not self.photos_scan:
+            self._message(self.lbl_res_scan, "Ajoutez au moins une photo.", T.WARN)
+            return
+        if self._occupe:
+            self._message(self.lbl_res_scan, "Une opération est déjà en cours…", T.MUTED)
+            return
+        opts, params, chemin = self._options_scan(), dict(self.params_app), self.photos_scan[0]
+        self._message(self.lbl_res_scan, "Calcul de l'aperçu (page 1)…", T.MUTED)
+
+        def travail(progres):
+            progres(0.2)
+            im = apercu_scan(chemin, opts, params)
+            progres(0.9)
+            return ("ok", im)
+
+        def fin(r):
+            if r[0] == "erreur":
+                self._message(self.lbl_res_scan, f"Aperçu impossible : {r[1]}", T.WARN)
+                return
+            self.pb_scan.value = 1
+            self._message(self.lbl_res_scan, "Aperçu de la page 1. Si le résultat vous plaît, créez le document.", T.MUTED)
+            box = BoxLayout(orientation="vertical", padding=dp(6), spacing=dp(6))
+            cadre = CadreImage()
+            cadre.set_texture(self._tex(r[1]))
+            box.add_widget(cadre)
+            b = BoutonPro(text="Fermer", bg=T.BTN)
+            box.add_widget(b)
+            pop = Popup(title="Aperçu du scanner", content=box, size_hint=(0.96, 0.92),
+                        background_color=(0.06, 0.05, 0.10, 1))
+            b.bind(on_press=lambda *_: pop.dismiss())
+            pop.open()
+
+        self._lancer(travail, fin, self.pb_scan)
+
+    def _exporter_scan_pdf(self, *_):
+        if not self.photos_scan:
+            self._message(self.lbl_res_scan, "Ajoutez au moins une photo.", T.WARN)
+            return
+        if self._occupe:
+            self._message(self.lbl_res_scan, "Une opération est déjà en cours…", T.MUTED)
+            return
+        sortie = self.sp_scan_sortie.text
+        ext = ".pdf" if sortie == "PDF" else (".txt" if sortie.startswith("Texte") else ".png")
+        self._demander_nom("Nom du document scanné", "document_scanne", ext,
+                           sortie.startswith("Images"), self._faire_scan_pdf)
+
+    def _faire_scan_pdf(self, nom):
+        if self._occupe:
+            self._message(self.lbl_res_scan, "Une opération est déjà en cours…", T.MUTED)
+            return
+        opts, params, fichiers = self._options_scan(), dict(self.params_app), list(self.photos_scan)
+        self._lire_cfg()
+        sauvegarder_config(self.cfg)
+        self._message(self.lbl_res_scan, "Nettoyage des pages en cours…", T.MUTED)
+
+        def travail(progres):
+            chemins, sig, resume = scanner_document(fichiers, opts, params, nom or "document_scanne", progres)
+            return ("ok", chemins, sig, resume)
+
+        def fin(r):
+            if r[0] == "erreur":
+                self._message(self.lbl_res_scan, f"Erreur : {r[1]}", T.WARN)
+                return
+            _, chemins, sig, resume = r
+            self.pb_scan.value = 1
+            liste_f = "\n".join(chemins[:3]) + (f"\n… et {len(chemins) - 3} autre(s)" if len(chemins) > 3 else "")
+            self._message(self.lbl_res_scan,
+                          f"{resume}\n{liste_f}\nSignature KoraStudio : {self._id_sig(sig)}\n"
+                          "Les pages restent dans la liste : changez de mode pour comparer.", T.OK)
+
+        self._lancer(travail, fin, self.pb_scan)
 
     # ------------------------------------------------------------ écran Outils
     def _ecran_outils(self):
         sv, box = scroll_box()
+        c_app = Carte("Application")
+        b_reg = BoutonPro(text="Réglages : apparence, dossier d'export, valeurs par défaut")
+        b_reg.bind(on_press=lambda *_: self._changer_onglet("reglages"))
+        c_app.add_widget(b_reg)
+        box.add_widget(c_app)
+
         c = Carte("Préréglages en un geste")
         c.add_widget(Texte(text="Configure format, taille et qualité sur l'onglet Photos.", color=T.MUTED, font_size="12sp"))
         for nom in PRESETS:
@@ -1565,7 +1873,7 @@ class KoraStudioApp(App):
             c.add_widget(b)
         box.add_widget(c)
 
-        c_ic = Carte("Créateur d'icônes Android / Play Store")
+        c_ic = CarteRepliable("Créateur d'icônes Android / Play Store")
         c_ic.add_widget(Texte(text="À partir de la photo affichée dans l'onglet Photos : icônes mdpi à xxxhdpi "
                                    "(carrées et rondes), Play Store 512, visuel 1024x500 et App Store 1024. "
                                    "Les fichiers mipmap gardent les noms exigés par Android.",
@@ -1575,7 +1883,7 @@ class KoraStudioApp(App):
         c_ic.add_widget(b_ic)
         box.add_widget(c_ic)
 
-        c_an = Carte("GIF ou WEBP animé")
+        c_an = CarteRepliable("GIF ou WEBP animé")
         c_an.add_widget(Texte(text="Assemble les photos importées (2 minimum) en animation. "
                                    "Parfait avec les images extraites d'une vidéo.", color=T.MUTED, font_size="11sp"))
         self.sp_anim_fmt = liste("GIF", ["GIF", "WEBP"])
@@ -1589,7 +1897,7 @@ class KoraStudioApp(App):
         c_an.add_widget(b_an)
         box.add_widget(c_an)
 
-        c_co = Carte("Collage de photos")
+        c_co = CarteRepliable("Collage de photos")
         c_co.add_widget(Texte(text="Grille de toutes les photos importées (36 maximum).", color=T.MUTED, font_size="11sp"))
         self.ti_col_cols = champ("2", "colonnes", input_filter="int")
         c_co.add_widget(ligne("Colonnes", self.ti_col_cols))
@@ -1610,7 +1918,7 @@ class KoraStudioApp(App):
         c_co.add_widget(self.lbl_res_outils)
         box.add_widget(c_co)
 
-        c_sig = Carte("Signature KoraStudio")
+        c_sig = CarteRepliable("Signature KoraStudio")
         c_sig.add_widget(Texte(text="Chaque fichier créé par KoraStudio contient une signature interne. "
                                     "Choisissez un fichier pour vérifier qu'il vient bien de l'application.",
                                color=T.MUTED, font_size="12sp"))
@@ -1630,7 +1938,7 @@ class KoraStudioApp(App):
         c2.add_widget(b_hv)
         box.add_widget(c2)
 
-        c3 = Carte("Guide d'astuces")
+        c3 = CarteRepliable("Guide d'astuces")
         for cle, titre in (("photo", "Photos"), ("media", "Média"), ("pdf", "PDF"), ("reglages", "Réglages")):
             c3.add_widget(Texte(text=titre, bold=True, color=T.TIP, font_size="13sp"))
             for a in ASTUCES[cle]:
@@ -1719,7 +2027,11 @@ class KoraStudioApp(App):
         sv, box = scroll_box()
         p = self.params_app
 
-        c_id = Carte("Identité OmniMath")
+        b_ret = BoutonPro(text="< Retour", height=dp(40))
+        b_ret.bind(on_press=lambda *_: self._changer_onglet("outils"))
+        box.add_widget(b_ret)
+
+        c_id = CarteRepliable("Identité OmniMath")
         c_id.add_widget(Texte(text=(
             f"{OMNIMATH_META['app_name']} v{OMNIMATH_META['version']}\n"
             f"Éditeur : {OMNIMATH_META['suite_name']} ({OMNIMATH_META['developer_account']})\n"
@@ -1764,7 +2076,7 @@ class KoraStudioApp(App):
         c_ui.add_widget(r)
         box.add_widget(c_ui)
 
-        c_d = Carte("Valeurs par défaut")
+        c_d = CarteRepliable("Valeurs par défaut")
         sp = liste(p["format_image_defaut"], FORMATS_20)
         sp.bind(text=lambda _w, v: self._defaut_format("format_image_defaut", v, self.sp_fmt))
         c_d.add_widget(ligne("Format photo", sp))
@@ -1787,7 +2099,7 @@ class KoraStudioApp(App):
         c_d.add_widget(r)
         box.add_widget(c_d)
 
-        c_s = Carte("Stockage")
+        c_s = CarteRepliable("Stockage")
         self.ti_set_dossier = champ(p["dossier_export"], "/storage/emulated/0/Download")
         self.ti_set_dossier.bind(focus=lambda _w, f: None if f else self._valider_dossier())
         c_s.add_widget(Texte(text="Dossier d'export (photos, audio, vidéo, PDF)", color=T.MUTED, font_size="12sp"))

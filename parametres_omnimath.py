@@ -9,7 +9,7 @@ from pathlib import Path
 
 OMNIMATH_META = {
     "app_name": "KoraStudio",
-    "version": "2.0.0",
+    "version": "1.13.45",
     "suite_name": "OmniMath",
     "developer_account": "fazad-colab",
     "developer_name": "Fazad Nassur",
@@ -36,7 +36,7 @@ PARAMETRES_DEFAUT = {
     "theme_sombre": True,
     "afficher_art_fond": True,
     "afficher_logo": True,
-    "opacite_art_fond": 0.85,
+    "opacite_art_fond": 1.0,
     "afficher_astuces": True,
     "fond_app_mode": "image",          # "image" ou "couleur"
     "fond_app_couleur": "#2A1450",
@@ -48,6 +48,7 @@ PARAMETRES_DEFAUT = {
     "format_audio_defaut": "WAV",
     "format_video_defaut": "MP4",
     "qualite_defaut": 90,
+    "fond_visible_v2": True,
 }
 
 FORMATS_IMAGE_VALIDES = ("PNG", "JPG", "JPEG", "WEBP", "BMP", "TIFF", "GIF", "ICO")
@@ -112,6 +113,11 @@ def charger_parametres_app():
                 data = loaded
         except Exception:
             pass
+    # Migration douce : les anciennes versions gardent tous leurs réglages,
+    # seul le fond devient plus visible une fois.
+    if data and not data.get("fond_visible_v2"):
+        data["opacite_art_fond"] = 1.0
+        data["fond_visible_v2"] = True
     return _nettoyer(data)
 
 

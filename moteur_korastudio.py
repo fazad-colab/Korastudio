@@ -38,6 +38,9 @@ FORMATS_20 = [
     "MPO", "DDS", "CUR", "XBM",
 ]
 
+if HEIF_OK:
+    FORMATS_20.append("HEIC")
+
 TAILLES_PRESET = [
     "Original", "512x512", "825x825", "1024x1024", "1280x720", "1920x1080",
     "1080x1080", "1080x1920", "413x531", "Personnalisé",
@@ -67,6 +70,9 @@ DEFAULT_CONFIG = {
     "frames_mode": "Toutes les X secondes", "frames_valeur": "1", "frames_format": "JPG", "frames_largeur": "Original",
     "note_pdf_nom": "notes_korastudio", "note_pdf_titre": "", "note_pdf_texte": "",
     "note_pdf_taille": "11",
+    "scan_mode": "Copie fidèle (couleurs)", "scan_sortie": "PDF", "scan_page": "A4",
+    "scan_police": "Auto (sans-serif)", "scan_redresser": True, "scan_rogner": True,
+    "scan_ombres": True, "scan_taches": True, "scan_maths": True, "scan_texte_cache": True,
 }
 
 # --------------------------------------------------------------------------- fichiers
@@ -292,6 +298,47 @@ def detecter_format_reel(chemin):
     return "AUTRE / CORROMPU"
 
 
+def _decoder_natif_android(chemin):
+    """Lit HEIC/HEIF/AVIF avec le décodeur d'Android (BitmapFactory), sans bibliothèque en plus.
+
+    Retourne une image PIL ou None (hors Android, Android < 9, fichier illisible).
+    """
+    tmp = None
+    try:
+        from jnius import autoclass  # type: ignore
+        BitmapFactory = autoclass("android.graphics.BitmapFactory")
+        Fmt = autoclass("android.graphics.Bitmap$CompressFormat")
+        FileOutputStream = autoclass("java.io.FileOutputStream")
+        bmp = BitmapFactory.decodeFile(str(chemin))
+        if bmp is None:
+            return None
+        tmp = dossier_temp() / f"natif_{uuid.uuid4().hex[:10]}.jpg"
+        flux = FileOutputStream(str(tmp))
+        bmp.compress(Fmt.JPEG, 95, flux)
+        flux.flush()
+        flux.close()
+        bmp.recycle()
+        orientation = 1
+        try:
+            ExifInterface = autoclass("android.media.ExifInterface")
+            orientation = ExifInterface(str(chemin)).getAttributeInt("Orientation", 1)
+        except Exception:
+            pass
+        with Image.open(tmp) as im:
+            im.load()
+            out = im.copy()
+        angle = {3: 180, 6: -90, 8: 90}.get(orientation)
+        return out.rotate(angle, expand=True) if angle else out
+    except Exception:
+        return None
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+
+
 def charger_ou_reparer_image(chemin, reparation_auto=True):
     """Ouvre l'image ; si elle est abîmée, tente de la récupérer.
 
@@ -305,6 +352,9 @@ def charger_ou_reparer_image(chemin, reparation_auto=True):
             im = ImageOps.exif_transpose(im)  # corrige les photos prises à la verticale
             return im.copy(), "OK"
     except Exception:
+        natif = _decoder_natif_android(p)
+        if natif is not None:
+            return natif, "OK (décodeur Android)"
         if not reparation_auto:
             raise ValueError("Image illisible (réparation automatique désactivée)")
 
@@ -331,6 +381,7 @@ PIL_FMT = {
     "TIFF": "TIFF", "GIF": "GIF", "ICO": "ICO", "PPM": "PPM", "PGM": "PPM",
     "PBM": "PPM", "TGA": "TGA", "PCX": "PCX", "SGI": "SGI", "EPS": "EPS",
     "DIB": "DIB", "MPO": "JPEG", "DDS": "DDS", "CUR": "ICO", "XBM": "XBM",
+    "HEIC": "HEIF",
 }
 SANS_ALPHA = {"JPEG", "BMP", "PPM", "EPS", "DIB", "PCX", "SGI"}
 
@@ -517,7 +568,12 @@ def infos_fichier(chemin):
         with Image.open(p) as im:
             return {"format": im.format or detecter_format_reel(p), "taille": im.size, "octets": octets}
     except Exception:
-        return {"format": detecter_format_reel(p), "taille": None, "octets": octets}
+        fmt_reel = detecter_format_reel(p)
+        taille = None
+        if fmt_reel.startswith("HEIF"):
+            natif = _decoder_natif_android(p)
+            taille = natif.size if natif is not None else None
+        return {"format": fmt_reel, "taille": taille, "octets": octets}
 
 
 # --- suppression / remplacement du fond (sans IA : fond uni ou presque uni)
@@ -739,7 +795,7 @@ def encoder_image(im, pil_fmt, cfg, signature=None, exif_orig=None):
         kw["optimize"] = True
     elif pil_fmt == "JPEG":
         kw.update(quality=qualite, optimize=True)
-    elif pil_fmt == "WEBP":
+    elif pil_fmt in ("WEBP", "HEIF"):
         kw["quality"] = qualite
     signe = False
     if signature:
@@ -1184,7 +1240,8 @@ def _latin1(texte):
     return texte.encode("latin-1", errors="replace").decode("latin-1")
 
 
-def exporter_pdf_notes(titre, texte, nom, taille, params=None, police_ttf=None):
+def exporter_pdf_notes(titre, texte, nom, taille, params=None, police_ttf=None,
+                       maths=True, police_manuscrit=None):
     """Crée un PDF A4 signé. Retourne (chemin, signature)."""
     from fpdf import FPDF  # fpdf2
 
@@ -1199,12 +1256,21 @@ def exporter_pdf_notes(titre, texte, nom, taille, params=None, police_ttf=None):
 
     pdf = _PDF(format="A4")
     pdf.nom_police = "Helvetica"
+    main_ok = False
     if unicode_ok:
         try:
             pdf.add_font("KS", "", str(police_ttf))
             pdf.nom_police = "KS"
+            main_ok = True
         except Exception:
             unicode_ok = False
+    if maths and police_manuscrit and Path(police_manuscrit).exists() and main_ok:
+        try:
+            pdf.add_font("KSH", "", str(police_manuscrit))
+        except Exception:
+            police_manuscrit = None
+    else:
+        police_manuscrit = None
     sig = generer_signature("NOTES_PDF")
     try:
         pdf.set_creator("KoraStudio")
@@ -1226,10 +1292,18 @@ def exporter_pdf_notes(titre, texte, nom, taille, params=None, police_ttf=None):
         pdf.multi_cell(0, taille * 0.7 + 4, prep(titre.strip()), new_x="LMARGIN", new_y="NEXT")
         pdf.ln(4)
     pdf.set_font(pdf.nom_police, size=taille)
+    from maths_manuscrit import en_symboles, ligne_est_maths
     for ligne in (texte or "").splitlines():
         if not ligne.strip():
             pdf.ln(taille * 0.5)
             continue
+        est_maths = maths and ligne_est_maths(ligne)
+        if est_maths:
+            ligne = en_symboles(ligne)
+        if est_maths and police_manuscrit:
+            pdf.set_font("KSH", size=taille + 2)
+        else:
+            pdf.set_font(pdf.nom_police, size=taille)
         pdf.multi_cell(0, taille * 0.6 + 1.5, prep(ligne), new_x="LMARGIN", new_y="NEXT")
 
     d = Path(params.get("dossier_export", ""))
@@ -1394,3 +1468,238 @@ def creer_collage(chemins, colonnes=2, espace=8, couleur="#FFFFFF", cellule=600,
     out = _unique(dossier_sortie(Path(chemins[0]), params) / nom_final(nom_base or "collage", _ext_pour(fmt)))
     out.write_bytes(octets)
     return True, f"Collage {cols}x{rows} ({toile.width}x{toile.height} px) : {out.name}", str(out)
+
+# --------------------------------------------------------------------------- mode scanner
+
+def _diviser_par_fond(gris, fond):
+    """gris * 255 / fond, sans ImageMath (absent des Pillow récents)."""
+    try:
+        from PIL import ImageMath
+        evaluer = getattr(ImageMath, "unsafe_eval", None) or ImageMath.eval
+        return evaluer("convert(min(255, a * 255 / (b + 1)), 'L')", a=gris, b=fond)
+    except Exception:
+        # repli : soustraction (fond - gris) = quantité d'encre, puis inversion
+        encre = ImageChops.subtract(fond, gris).point(lambda v: min(255, int(v * 1.15)))
+        return ImageChops.invert(encre)
+
+
+def _normaliser_eclairage(gris):
+    """Retire les ombres en divisant l'image par une estimation floue du fond."""
+    try:
+        from PIL import ImageMath
+        rayon = max(15, min(gris.size) // 40)
+        fond = gris.filter(ImageFilter.GaussianBlur(radius=rayon))
+        # min(255, ...) évite les pixels brûlés ; +1 évite la division par zéro
+        return _diviser_par_fond(gris, fond)
+    except Exception:
+        return gris
+
+
+def ameliorer_document(im, niveaux_gris=True, contraste=1.4,
+                       retirer_ombres=True, nettete=True):
+    """Effet scanner : blanchit le fond, renforce le texte, retire les ombres.
+
+    - niveaux_gris : texte noir sur fond blanc (idéal pour un document imprimé)
+    - contraste : facteur 1.0 = neutre, 2.5 = très contrasté
+    - retirer_ombres : normalise l'éclairage inégal d'une photo prise à la main
+    - nettete : accentue les contours du texte
+    """
+    rgb = im.convert("RGB")
+
+    # 1) Correction de la dominante de couleur canal par canal
+    r, g, b = rgb.split()
+    rgb = Image.merge("RGB", (
+        ImageOps.autocontrast(r, cutoff=1),
+        ImageOps.autocontrast(g, cutoff=1),
+        ImageOps.autocontrast(b, cutoff=1),
+    ))
+
+    gris = ImageOps.grayscale(rgb)
+
+    # 2) Suppression des ombres / éclairage inégal
+    if retirer_ombres:
+        gris = _normaliser_eclairage(gris)
+
+    # 3) Choix du rendu final
+    if niveaux_gris:
+        resultat = gris
+    else:
+        # Garde un peu de couleur (15 % de l'original mélangé au gris)
+        resultat = Image.blend(gris.convert("RGB"), rgb, 0.15)
+
+    # 4) Contraste et netteté
+    if contraste and abs(contraste - 1.0) > 0.01:
+        resultat = ImageEnhance.Contrast(resultat).enhance(contraste)
+    if nettete:
+        resultat = resultat.filter(ImageFilter.UnsharpMask(radius=1.2, percent=140, threshold=2))
+
+    return resultat
+
+
+def photos_scannees_vers_pdf(fichiers, cfg_scan, params, nom="document"):
+    """Crée un PDF signé KoraStudio à partir de photos (effet scanner optionnel).
+
+    cfg_scan :
+      - scan_actif     : bool
+      - scan_gris      : bool
+      - scan_ombres    : bool
+      - scan_contraste : float (1.0 à 2.5)
+    """
+    try:
+        from fpdf import FPDF
+    except ImportError:
+        raise ImportError("Module fpdf2 requis pour créer un PDF (pip install fpdf2)")
+
+    signature = generer_signature("SCAN")
+
+    # Dossier de sortie : dossier d'export si valide, sinon à côté de la 1re photo
+    dossier = Path(params.get("dossier_export") or "")
+    if not (dossier.is_dir() and os.access(dossier, os.W_OK)):
+        dossier = Path(fichiers[0]).parent
+    sortie = _unique(dossier / nom_final(nom, ".pdf"))
+
+    # Le PDF est signé dans ses métadonnées (subject + keywords + creator)
+    pdf = FPDF(unit="pt", format="A4")
+    pdf.set_auto_page_break(False)
+    pdf.set_creator(f"KoraStudio v{OMNIMATH_META['version']} (OmniMath)")
+    pdf.set_producer(f"KoraStudio v{OMNIMATH_META['version']}")
+    pdf.set_subject(signature)
+    pdf.set_keywords(f"KoraStudio,{signature}")
+    pdf.set_title(nom)
+
+    pages = 0
+    for chemin in fichiers:
+        try:
+            im, _etat = charger_ou_reparer_image(chemin, True)
+        except Exception as e:
+            enregistrer_log(f"SCAN->PDF ECHEC {Path(chemin).name} : {e}")
+            continue
+
+        if cfg_scan.get("scan_actif"):
+            im = ameliorer_document(
+                im,
+                niveaux_gris=bool(cfg_scan.get("scan_gris", True)),
+                contraste=float(cfg_scan.get("scan_contraste", 1.4)),
+                retirer_ombres=bool(cfg_scan.get("scan_ombres", True)),
+            )
+
+        tampon = BytesIO()
+        im.convert("RGB").save(tampon, format="JPEG", quality=88, optimize=True)
+        tampon.seek(0)
+
+        pdf.add_page()
+        page_w, page_h = 595, 842  # A4 portrait en points
+        img_w, img_h = im.size
+        ratio = min(page_w / img_w, page_h / img_h) * 0.96
+        w, h = img_w * ratio, img_h * ratio
+        pdf.image(tampon, x=(page_w - w) / 2, y=(page_h - h) / 2,
+                  w=w, h=h, type="JPEG")
+        pages += 1
+
+    if pages == 0:
+        raise ValueError("Aucune image valide à inclure dans le PDF")
+
+    pdf.output(str(sortie))
+    enregistrer_log(f"SCAN->PDF {pages} page(s) -> {sortie} | {signature}")
+    return str(sortie), signature
+    
+# --------------------------------------------------------------------------- Scanner Pro
+
+def scanner_document_parfait(im, mode_noir_blanc=True, retirer_ombres=True, supprimer_taches=True):
+    """
+    Transforme une photo de document en une copie parfaite (effet scanner professionnel).
+    - mode_noir_blanc : Force le texte en noir pur et le fond en blanc pur.
+    - retirer_ombres : Divise l'image par une version floue d'elle-même pour annuler l'éclairage inégal.
+    - supprimer_taches : Applique un filtre médian pour enlever les petits points noirs (poussière, encre).
+    """
+    rgb = im.convert("RGB")
+    gris = ImageOps.grayscale(rgb)
+    
+    # 1. Correction de l'éclairage (Retirer les ombres de la main / du téléphone)
+    if retirer_ombres:
+        fond = gris.filter(ImageFilter.GaussianBlur(radius=40))
+        try:
+            # pixel_original / fond_flou * 255 (normalise le blanc)
+            gris = _diviser_par_fond(gris, fond)
+        except Exception:
+            pass # on continue avec l'image d'origine
+
+    # 2. Binarisation (Rendre le fond 100% blanc et le texte 100% noir)
+    if mode_noir_blanc:
+        # On augmente fortement le contraste avant de trancher
+        gris = ImageEnhance.Contrast(gris).enhance(1.8)
+        # Seuil : tout ce qui est plus sombre que 140 devient noir (0), le reste blanc (255)
+        gris = gris.point(lambda x: 255 if x > 140 else 0)
+
+    # 3. Suppression des taches / bruits
+    if supprimer_taches:
+        gris = gris.filter(ImageFilter.MedianFilter(size=3))
+
+    # 4. Netteté du texte
+    gris = gris.filter(ImageFilter.UnsharpMask(radius=1.5, percent=150, threshold=2))
+
+    return gris.convert("RGB")
+
+
+def photos_scannees_vers_pdf(fichiers, options_scan, params, nom="document_scanne"):
+    """Crée un PDF propre et signé KoraStudio à partir de photos scannées."""
+    try:
+        from fpdf import FPDF
+    except ImportError:
+        raise ImportError("Module fpdf2 requis pour créer un PDF (pip install fpdf2)")
+
+    signature = generer_signature("SCAN")
+    
+    # Dossier de destination
+    dossier = Path(params.get("dossier_export") or "")
+    if not (dossier.is_dir() and os.access(dossier, os.W_OK)):
+        dossier = Path(fichiers[0]).parent
+    sortie = _unique(dossier / nom_final(nom, ".pdf"))
+
+    # Initialisation du PDF avec signature
+    pdf = FPDF(unit="pt", format="A4")
+    pdf.set_auto_page_break(False)
+    pdf.set_creator(f"KoraStudio v{OMNIMATH_META['version']} (OmniMath)")
+    pdf.set_producer(f"KoraStudio v{OMNIMATH_META['version']}")
+    pdf.set_subject(signature)
+    pdf.set_keywords(f"KoraStudio,{signature}")
+    pdf.set_title(nom)
+
+    pages = 0
+    for chemin in fichiers:
+        try:
+            # Charge et corrige l'orientation EXIF
+            im, _ = charger_ou_reparer_image(chemin, True)
+        except Exception as e:
+            enregistrer_log(f"SCAN PDF ECHEC {Path(chemin).name} : {e}")
+            continue
+
+        # Application du traitement Scanner
+        if options_scan.get("actif"):
+            im = scanner_document_parfait(
+                im,
+                mode_noir_blanc=options_scan.get("noir_blanc", True),
+                retirer_ombres=options_scan.get("ombres", True),
+                supprimer_taches=options_scan.get("taches", True)
+            )
+
+        # Conversion en JPEG pour le PDF
+        tampon = BytesIO()
+        im.save(tampon, format="JPEG", quality=90, optimize=True)
+        tampon.seek(0)
+
+        # Centrage sur page A4
+        pdf.add_page()
+        page_w, page_h = 595, 842  # A4 en points
+        img_w, img_h = im.size
+        ratio = min(page_w / img_w, page_h / img_h) * 0.95 # 95% pour laisser une marge
+        w, h = img_w * ratio, img_h * ratio
+        pdf.image(tampon, x=(page_w - w) / 2, y=(page_h - h) / 2, w=w, h=h, type="JPEG")
+        pages += 1
+
+    if pages == 0:
+        raise ValueError("Aucune image valide à inclure dans le PDF")
+
+    pdf.output(str(sortie))
+    enregistrer_log(f"SCAN->PDF {pages} page(s) -> {sortie} | {signature}")
+    return str(sortie), signature
