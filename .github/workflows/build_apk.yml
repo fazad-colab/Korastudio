@@ -34,14 +34,17 @@ jobs:
       - name: Installer Buildozer
         run: pip install buildozer==1.5.0 cython==0.29.33
 
-      # Pas de restore-keys : on repart d'un cache propre après un changement de spec (évite les restes d'un build cassé).
-      - name: Cache Buildozer
-        uses: actions/cache@v4
+      # Le cache est restauré ici et sauvegardé à la fin MÊME en cas d'échec : après une panne réseau,
+      # la nouvelle tentative repart de ce qui est déjà téléchargé au lieu de tout recommencer.
+      - name: Restaurer le cache Buildozer
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-v4-arm64-v8a-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+          key: buildozer-v5-${{ hashFiles('buildozer.spec') }}-${{ github.run_id }}
+          restore-keys: |
+            buildozer-v5-${{ hashFiles('buildozer.spec') }}-
 
       # AAPT (Android) refuse certains PNG : JPEG renommé en .png, palette, 16 bits, profil ICC...
       # On ré-encode l'icône en PNG 8 bits RGBA standard. L'apparence du logo ne change pas
@@ -75,24 +78,53 @@ jobs:
         id: build
         run: |
           set -o pipefail
-          yes | buildozer android release 2>&1 | tee build.log
+          : > build.log
+          reussi=0
+          for essai in 1 2 3; do
+            echo "=== Tentative $essai/3 ===" | tee -a build.log
+            if buildozer android release 2>&1 | tee -a build.log; then
+              reussi=1
+              break
+            fi
+            # On ne recommence que pour une panne réseau (502, 504, délai dépassé...), pas pour une vraie erreur de code.
+            if tail -400 build.log | grep -qE "HTTP Error 5[0-9][0-9]|Bad Gateway|Gateway Time-out|timed out|Connection reset|Temporary failure|Max retries"; then
+              echo "Panne réseau détectée : nouvelle tentative dans 45 s" | tee -a build.log
+              sleep 45
+            else
+              break
+            fi
+          done
+          [ "$reussi" = 1 ]
 
-      # Affiche la VRAIE erreur sans avoir à fouiller 24 000 lignes.
+      - name: Sauvegarder le cache Buildozer
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.buildozer
+            .buildozer
+          key: buildozer-v5-${{ hashFiles('buildozer.spec') }}-${{ github.run_id }}
+
+      # Affiche la VRAIE erreur sans avoir à fouiller des milliers de lignes.
       - name: Résumé des erreurs de compilation
         if: failure() && steps.build.outcome == 'failure'
         run: |
           {
+            echo '## Adresses qui ont échoué au téléchargement'
+            echo '```'
+            grep -n -B6 -E "HTTPError|Download failed" build.log | grep -E "http|Download|HTTPError" | tail -15
+            echo '```'
             echo '## Erreurs de compilation (extraites du log)'
             echo '```'
-            grep -n -E "FAILURE:|What went wrong|error:|Error:|ERROR|Traceback|Exception|Could not|No matching|not found|No such file|Duplicate class|Command failed|Build failed" build.log | tail -60
+            grep -n -E "FAILURE:|What went wrong|error:|Error:|ERROR|Traceback|Could not|No matching|not found|No such file|Duplicate class|Command failed|Build failed" build.log | tail -40
             echo '```'
-            echo '## 80 dernières lignes'
+            echo '## 60 dernières lignes'
             echo '```'
-            tail -80 build.log
+            tail -60 build.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          grep -n -E "FAILURE:|What went wrong|error:|Error:|Traceback|Could not|Duplicate class|Command failed" build.log \
-            | tail -8 | while read -r l; do echo "::error::${l:0:300}"; done
+          grep -n -E "HTTPError|FAILURE:|What went wrong|Could not|Duplicate class|Command failed" build.log \
+            | tail -6 | while read -r l; do echo "::error::${l:0:300}"; done
 
       - name: Envoyer le log complet
         if: always()
