@@ -13,7 +13,7 @@ from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.image import Image as CoreImage
 from kivy.core.window import Window
-from kivy.graphics import Color, Rectangle, RoundedRectangle
+from kivy.graphics import Color, Ellipse, Line, Rectangle, RoundedRectangle
 from kivy.graphics.transformation import Matrix
 from kivy.metrics import dp
 from kivy.resources import resource_find
@@ -39,7 +39,7 @@ from moteur_korastudio import (
     COULEURS_RAPIDES, DEFAULT_CONFIG, EXT_IMAGES, EXT_MEDIA, FILTRES,scanner_document_parfait, photos_scannees_vers_pdf, FONDS_MODES, FORMATS_20,
     FORMATS_AUDIO, FORMATS_VIDEO, FREQUENCES, MODELES_PDF, SYMBOLES_MATHS, TAILLES_PRESET,
     charger_config, charger_ou_reparer_image, construire_resultat, convertir_media_hors_ligne,
-    couper_media, decouper_en_morceaux, detecter_format_reel, dimensions_finales, diagnostic_fond, dossier_temp, photos_scannees_vers_pdf,
+    couper_media, decouper_en_morceaux, detecter_format_reel, dimensions_finales, diagnostic_fond, dossier_temp,
     definir_fond_utilisateur, duree_media, enregistrer_log, encoder_image, exporter_pdf_notes,
     extraire_images_video, ffmpeg_disponible, fmt_octets, fmt_temps, generer_signature, hex_vers_rgb,
     infos_fichier, lire_log, lire_signature, nom_final, nettoyer_temp, parse_temps, photos_vers_pdf,
@@ -47,8 +47,9 @@ from moteur_korastudio import (
     traiter_image, vider_log, creer_collage, generer_pack_icones, images_vers_anime,
 )
 from maths_manuscrit import trouver_police
-from scanner_fidele import (DESCRIPTIONS_MODES, MODES_SCAN, PAGES_SCAN, POLICES_SCAN, SORTIES_SCAN,
-                            apercu_scan, ocr_disponible, scanner_document)
+from scanner_fidele import (DESCRIPTIONS_MODES, MODES_SCAN, PAGES_SCAN, POIDS_SCAN, POLICES_SCAN, SORTIES_SCAN,
+                            apercu_scan, ocr_disponible, scanner_document, trouver_coins)
+from scanner_fidele import _tourner as tourner_page
 from parametres_omnimath import (
     OMNIMATH_META, PARAMETRES_DEFAUT, charger_parametres_app, sauvegarder_parametres_app,
 )
@@ -488,6 +489,71 @@ class VisionneusePopup(ModalView):
             self.sc.zoomer(f, self.zone.center)
 
 
+class CadrageCoins(FloatLayout):
+    """Image + quadrilatère à quatre poignées : on glisse les coins sur ceux de la feuille."""
+
+    def __init__(self, texture, coins, **kw):
+        super().__init__(**kw)
+        self.tex = texture
+        self.coins = [list(c) for c in coins]
+        self._actif = None
+        self.bind(pos=self._dessiner, size=self._dessiner)
+
+    def _rect(self):
+        tw, th = self.tex.size
+        e = min(self.width / tw, self.height / th)
+        w, h = tw * e, th * e
+        return self.x + (self.width - w) / 2, self.y + (self.height - h) / 2, w, h
+
+    def _pos(self, c):
+        x, y, w, h = self._rect()
+        return x + c[0] * w, y + (1 - c[1]) * h
+
+    def _dessiner(self, *_):
+        if self.width <= 1 or self.height <= 1:
+            return
+        self.canvas.clear()
+        x, y, w, h = self._rect()
+        pts = [self._pos(c) for c in self.coins]
+        with self.canvas:
+            Color(1, 1, 1, 1)
+            Rectangle(texture=self.tex, pos=(x, y), size=(w, h))
+            Color(0.95, 0.80, 0.35, 1)
+            Line(points=[v for p in pts for v in p], close=True, width=dp(1.8))
+            for px, py in pts:
+                Color(0.38, 0.22, 0.68, 0.85)
+                Ellipse(pos=(px - dp(15), py - dp(15)), size=(dp(30), dp(30)))
+                Color(1, 1, 1, 1)
+                Line(circle=(px, py, dp(15)), width=dp(1.5))
+
+    def on_touch_down(self, touch):
+        if not self.collide_point(*touch.pos):
+            return False
+        d = [((self._pos(c)[0] - touch.x) ** 2 + (self._pos(c)[1] - touch.y) ** 2, i) for i, c in enumerate(self.coins)]
+        dist, i = min(d)
+        if dist <= dp(56) ** 2:
+            self._actif = i
+            touch.grab(self)
+            return True
+        return False
+
+    def on_touch_move(self, touch):
+        if touch.grab_current is self and self._actif is not None:
+            x, y, w, h = self._rect()
+            self.coins[self._actif] = [max(0.0, min(1.0, (touch.x - x) / w)),
+                                       max(0.0, min(1.0, 1 - (touch.y - y) / h))]
+            self._dessiner()
+            return True
+        return super().on_touch_move(touch)
+
+    def on_touch_up(self, touch):
+        if touch.grab_current is self:
+            touch.ungrab(self)
+            self._actif = None
+            return True
+        return super().on_touch_up(touch)
+
+
 class NomPopup(Popup):
     """Demande le nom du fichier ; « _korastudio » est toujours ajouté."""
 
@@ -544,7 +610,10 @@ class KoraStudioApp(App):
         self.fichiers_photo = []
         self.index_apercu = 0
         self.fichier_media = None
-        self.photos_scan = [] 
+        self.photos_scan = []
+        self.rot_scan = {}      # rotation choisie par page (degrés)
+        self.coins_scan = {}    # cadrage (4 coins) choisi par page
+        self._exports = []      # derniers fichiers créés, pour le partage
         self.onglet = "scanner"
         self._occupe = False
         self._miniatures = {}
@@ -735,6 +804,54 @@ class KoraStudioApp(App):
         self.bandeau.opacity = 1
         self.bandeau.height = dp(34)
         self.bandeau.text = "Astuce : " + random.choice(ASTUCES.get(self.onglet, ASTUCES["photo"]))
+
+    # ------------------------------------------------------------ partage
+    def _barre_partage(self):
+        """Boutons WhatsApp / WhatsApp Business / autres applications / Téléchargements."""
+        zone = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(42 * 2 + 6 + 22), spacing=dp(6))
+        zone.add_widget(Texte(text="Envoyer le dernier fichier créé :", color=T.MUTED, font_size="11sp"))
+        r1 = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
+        vert = (0.07, 0.52, 0.28, 0.96)
+        for txt, cle, bg in (("WhatsApp", "whatsapp", vert), ("WhatsApp Business", "business", vert),
+                             ("Autres…", None, T.BTN)):
+            b = BoutonPro(text=txt, bg=bg, height=dp(42), font_size="12sp")
+            b.bind(on_press=lambda _b, c=cle: self._partager(c))
+            r1.add_widget(b)
+        zone.add_widget(r1)
+        b_dl = BoutonPro(text="Enregistrer dans Téléchargements / KoraStudio", height=dp(42), font_size="12sp")
+        b_dl.bind(on_press=lambda *_: self._enregistrer_telechargements())
+        zone.add_widget(b_dl)
+        return zone
+
+    def _lancer_partage(self, fonction):
+        if not self._exports:
+            popup_texte("Partage", "Créez d'abord un fichier : le partage envoie le dernier résultat.")
+            return
+        fichiers = list(self._exports)
+
+        def tache():
+            try:
+                ok, msg = fonction(fichiers)
+            except Exception as e:
+                ok, msg = False, str(e)
+            if not ok:
+                Clock.schedule_once(lambda dt: popup_texte("Partage", msg))
+
+        threading.Thread(target=tache, daemon=True).start()
+
+    def _partager(self, cle=None):
+        from partage_android import partager
+        self._lancer_partage(lambda f: partager(f, cle))
+
+    def _enregistrer_telechargements(self):
+        from partage_android import publier_telechargements
+
+        def faire(fichiers):
+            ok, msg = publier_telechargements(fichiers)
+            Clock.schedule_once(lambda dt: popup_texte("Téléchargements", msg))
+            return True, msg
+
+        self._lancer_partage(faire)
 
     def _message(self, label, texte, couleur=None):
         label.text = texte
@@ -938,6 +1055,7 @@ class KoraStudioApp(App):
         c5.add_widget(self.pb_photo)
         self.lbl_res_photo = Texte(text="", color=T.MUTED, font_size="12sp")
         c5.add_widget(self.lbl_res_photo)
+        c5.add_widget(self._barre_partage())
         box.add_widget(c5)
 
         for w in (self.sp_fmt, self.sp_size, self.sp_filtre, self.sp_rot, self.sp_fond, self.sp_fond_mode, self.sp_zone):
@@ -1001,6 +1119,7 @@ class KoraStudioApp(App):
             self.cfg.update({
                 "scan_mode": self.sp_scan_mode.text, "scan_sortie": self.sp_scan_sortie.text,
                 "scan_page": self.sp_scan_page.text, "scan_police": self.sp_scan_police.text,
+                "scan_poids": self.sp_scan_poids.text, "scan_perspective": bool(self.sw_scan_persp.active),
                 "scan_redresser": bool(self.sw_scan_redresser.active), "scan_rogner": bool(self.sw_scan_rogner.active),
                 "scan_ombres": bool(self.sw_scan_ombres.active), "scan_taches": bool(self.sw_scan_taches.active),
                 "scan_maths": bool(self.sw_scan_maths.active), "scan_texte_cache": bool(self.sw_scan_cache.active),
@@ -1243,18 +1362,20 @@ class KoraStudioApp(App):
         self._message(self.lbl_res_photo, "Conversion en cours…", T.MUTED)
 
         def travail(progres):
-            lignes, ok = [], 0
+            lignes, ok, sorties = [], 0, []
             for i, c in enumerate(fichiers):
                 try:
                     info, out, sig = traiter_image(c, cfg, params, nom or None, i + 1 if nom else None,
                                                    len(fichiers) if nom else 1)
                     lignes.append(f"OK  {Path(out).name}\n      {info}\n      signature {self._id_sig(sig)}")
                     enregistrer_log(f"PHOTO {Path(c).name} [{info}] -> {out} | {sig}")
+                    sorties.append(out)
                     ok += 1
                 except Exception as e:
                     lignes.append(f"ECHEC  {Path(c).name} : {e}")
                     enregistrer_log(f"ECHEC PHOTO {Path(c).name} : {e}")
                 progres((i + 1) / len(fichiers))
+            self._exports = list(sorties)
             return ("ok", ok, lignes)
 
         def fin(res):
@@ -1286,18 +1407,20 @@ class KoraStudioApp(App):
         self._message(self.lbl_res_photo, "Réparation en cours…", T.MUTED)
 
         def travail(progres):
-            lignes, ok = [], 0
+            lignes, ok, sorties = [], 0, []
             for i, c in enumerate(fichiers):
                 try:
                     msg, out, sig = reparer_image(c, params, nom or None, i + 1 if nom else None,
                                                   len(fichiers) if nom else 1)
                     lignes.append(f"OK  {Path(out).name}\n      {msg}\n      signature {self._id_sig(sig)}")
                     enregistrer_log(f"REPARATION {Path(c).name} [{msg}] -> {out} | {sig}")
+                    sorties.append(out)
                     ok += 1
                 except Exception as e:
                     lignes.append(f"ECHEC  {Path(c).name} : {e}")
                     enregistrer_log(f"ECHEC REPARATION {Path(c).name} : {e}")
                 progres((i + 1) / len(fichiers))
+            self._exports = list(sorties)
             return ("ok", ok, lignes)
 
         def fin(res):
@@ -1332,6 +1455,7 @@ class KoraStudioApp(App):
             progres(0.4)
             out, sig = photos_vers_pdf(fichiers, cfg, params, nom or "photos")
             enregistrer_log(f"PHOTOS->PDF {len(fichiers)} page(s) -> {out} | {sig}")
+            self._exports = [out]
             return ("ok", out, sig)
 
         def fin(res):
@@ -1582,6 +1706,9 @@ class KoraStudioApp(App):
         p0 = cfg.get("scan_page") if cfg.get("scan_page") in PAGES_SCAN else PAGES_SCAN[0]
         self.sp_scan_page = liste(p0, PAGES_SCAN)
         cm.add_widget(ligne("Format de page", self.sp_scan_page))
+        w0 = cfg.get("scan_poids") if cfg.get("scan_poids") in POIDS_SCAN else POIDS_SCAN[1]
+        self.sp_scan_poids = liste(w0, POIDS_SCAN)
+        cm.add_widget(ligne("Poids du PDF", self.sp_scan_poids))
         try:
             moteur = ocr_disponible()
         except Exception:
@@ -1600,6 +1727,8 @@ class KoraStudioApp(App):
         r, self.sw_scan_redresser = ligne_switch("Redresser la page automatiquement", cfg.get("scan_redresser", True))
         ca.add_widget(r)
         r, self.sw_scan_rogner = ligne_switch("Rogner autour de la feuille", cfg.get("scan_rogner", True))
+        ca.add_widget(r)
+        r, self.sw_scan_persp = ligne_switch("Remettre à plat les photos prises de biais", cfg.get("scan_perspective", False))
         ca.add_widget(r)
         r, self.sw_scan_ombres = ligne_switch("Supprimer les ombres", cfg.get("scan_ombres", True))
         ca.add_widget(r)
@@ -1625,6 +1754,7 @@ class KoraStudioApp(App):
         cg.add_widget(self.pb_scan)
         self.lbl_res_scan = Texte(text="", color=T.MUTED, font_size="12sp")
         cg.add_widget(self.lbl_res_scan)
+        cg.add_widget(self._barre_partage())
         box.add_widget(cg)
 
         self._maj_liste_scan()
@@ -1671,6 +1801,7 @@ class KoraStudioApp(App):
         c.add_widget(b_clr)
         self.lbl_res_pdf = Texte(text="", color=T.MUTED, font_size="12sp")
         c.add_widget(self.lbl_res_pdf)
+        c.add_widget(self._barre_partage())
         box.add_widget(c)
         return sv
     def _appliquer_modele(self, _sp, valeur):
@@ -1704,10 +1835,17 @@ class KoraStudioApp(App):
         sauvegarder_config(self.cfg)
         self._message(self.lbl_res_pdf, f"PDF enregistré :\n{out}\nsignature {self._id_sig(sig)}", T.OK)
         enregistrer_log(f"PDF -> {out} | {sig}")
+        self._exports = [out]
         
     # --- Méthodes du Scanner Pro ---
 
     def _prendre_photo_scan(self, *_):
+        try:  # appareil photo natif via MediaStore (sans FileProvider) ; sinon repli sur plyer
+            from partage_android import prendre_photo
+            prendre_photo(lambda ch: Clock.schedule_once(lambda dt: self._photo_scan_prise(ch), 0), dossier_temp())
+            return
+        except Exception:
+            pass
         try:
             from plyer import camera
             chemin = str(dossier_temp() / f"scan_{random.randint(100000, 999999)}.jpg")
@@ -1737,6 +1875,55 @@ class KoraStudioApp(App):
         if nouveaux:
             self._message(self.lbl_res_scan, f"{len(nouveaux)} photo(s) ajoutée(s) à la file d'attente.", T.OK)
 
+    def _cadrer_page(self, chemin):
+        """Écran de cadrage : quatre poignées à glisser sur les coins de la feuille."""
+        try:
+            im, _ = charger_ou_reparer_image(chemin, True)
+            im = tourner_page(im, {"rotations": self.rot_scan}, chemin).copy()  # rotation seule
+            im.thumbnail((1400, 1400))
+        except Exception as e:
+            self._message(self.lbl_res_scan, f"Cadrage impossible : {e}", T.WARN)
+            return
+        par_defaut = [(0.06, 0.06), (0.94, 0.06), (0.94, 0.94), (0.06, 0.94)]
+        coins = self.coins_scan.get(str(chemin)) or trouver_coins(im) or par_defaut
+        cadre = CadrageCoins(self._tex(im), coins)
+        box = BoxLayout(orientation="vertical", padding=dp(6), spacing=dp(6))
+        box.add_widget(Texte(text="Glissez les 4 ronds sur les coins de la feuille. La page sera remise à plat.",
+                             font_size="12sp", color=(0.95, 0.95, 0.98, 1)))
+        box.add_widget(cadre)
+        rang = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(6))
+        b_auto = BoutonPro(text="Détecter", font_size="12sp")
+        b_aucun = BoutonPro(text="Sans cadrage", font_size="12sp", bg=T.WARN)
+        b_ok = BoutonPro(text="Valider", bg=T.OK, font_size="12sp")
+        for b in (b_auto, b_aucun, b_ok):
+            rang.add_widget(b)
+        box.add_widget(rang)
+        pop = Popup(title="Cadrer la page", content=box, size_hint=(0.97, 0.94),
+                    background_color=(0.06, 0.05, 0.10, 1), auto_dismiss=False)
+
+        def detecter(*_):
+            cadre.coins = [list(c) for c in (trouver_coins(im) or par_defaut)]
+            cadre._dessiner()
+
+        def sans(*_):
+            self.coins_scan.pop(str(chemin), None)
+            pop.dismiss()
+            self._maj_liste_scan()
+
+        def valider(*_):
+            self.coins_scan[str(chemin)] = [tuple(c) for c in cadre.coins]
+            pop.dismiss()
+            self._maj_liste_scan()
+
+        b_auto.bind(on_press=detecter)
+        b_aucun.bind(on_press=sans)
+        b_ok.bind(on_press=valider)
+        pop.open()
+
+    def _tourner_scan(self, chemin):
+        self.rot_scan[str(chemin)] = (int(self.rot_scan.get(str(chemin), 0)) + 90) % 360
+        self._maj_liste_scan()
+
     def _retirer_scan(self, index):
         if 0 <= index < len(self.photos_scan):
             self.photos_scan.pop(index)
@@ -1749,6 +1936,8 @@ class KoraStudioApp(App):
 
     def _vider_scan(self):
         self.photos_scan.clear()
+        self.coins_scan.clear()
+        self.rot_scan.clear()
         self._maj_liste_scan()
         self._message(self.lbl_res_scan, "File d'attente vidée.", T.MUTED)
 
@@ -1762,14 +1951,22 @@ class KoraStudioApp(App):
         self.lbl_scan_nb.text = f"{len(self.photos_scan)} page(s) prête(s) à être scannée(s)."
         for i, chemin in enumerate(self.photos_scan):
             row = BoxLayout(size_hint_y=None, height=dp(38), spacing=dp(4))
-            lbl = Label(text=f"{i+1}. {Path(chemin).name}", size_hint_x=0.7,
+            rot = int(self.rot_scan.get(str(chemin), 0)) % 360
+            lbl = Label(text=f"{i+1}. {Path(chemin).name}" + (f"  ({rot}°)" if rot else ""), size_hint_x=0.38,
                         color=T.TEXT, halign="left", valign="middle", font_size="12sp")
             lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
-            b_up = BoutonPro(text="↑", size_hint_x=0.15, height=dp(38), font_size="14sp")
+            b_cad = BoutonPro(text="Cadre", size_hint_x=0.17, height=dp(38), font_size="11sp",
+                              bg=T.ACTIVE if str(chemin) in self.coins_scan else None)
+            b_cad.bind(on_press=lambda _b, ch=chemin: self._cadrer_page(ch))
+            b_rot = BoutonPro(text="90°", size_hint_x=0.14, height=dp(38), font_size="12sp")
+            b_rot.bind(on_press=lambda _b, ch=chemin: self._tourner_scan(ch))
+            b_up = BoutonPro(text="↑", size_hint_x=0.14, height=dp(38), font_size="14sp")
             b_up.bind(on_press=lambda _b, idx=i: self._monter_scan(idx))
-            b_x = BoutonPro(text="✕", bg=T.WARN, size_hint_x=0.15, height=dp(38), font_size="14sp")
+            b_x = BoutonPro(text="✕", bg=T.WARN, size_hint_x=0.14, height=dp(38), font_size="14sp")
             b_x.bind(on_press=lambda _b, idx=i: self._retirer_scan(idx))
             row.add_widget(lbl)
+            row.add_widget(b_cad)
+            row.add_widget(b_rot)
             row.add_widget(b_up)
             row.add_widget(b_x)
             self.liste_scan.add_widget(row)
@@ -1780,7 +1977,9 @@ class KoraStudioApp(App):
             "police": self.sp_scan_police.text, "redresser": bool(self.sw_scan_redresser.active),
             "rogner": bool(self.sw_scan_rogner.active), "ombres": bool(self.sw_scan_ombres.active),
             "taches": bool(self.sw_scan_taches.active), "maths": bool(self.sw_scan_maths.active),
-            "texte_cache": bool(self.sw_scan_cache.active),
+            "texte_cache": bool(self.sw_scan_cache.active), "poids": self.sp_scan_poids.text,
+            "rotations": dict(self.rot_scan), "coins": dict(self.coins_scan),
+            "perspective": bool(self.sw_scan_persp.active),
         }
 
     def _apercu_scan(self, *_):
@@ -1848,6 +2047,7 @@ class KoraStudioApp(App):
                 self._message(self.lbl_res_scan, f"Erreur : {r[1]}", T.WARN)
                 return
             _, chemins, sig, resume = r
+            self._exports = list(chemins)
             self.pb_scan.value = 1
             liste_f = "\n".join(chemins[:3]) + (f"\n… et {len(chemins) - 3} autre(s)" if len(chemins) > 3 else "")
             self._message(self.lbl_res_scan,
@@ -1916,6 +2116,7 @@ class KoraStudioApp(App):
         c_co.add_widget(self.pb_outils)
         self.lbl_res_outils = Texte(text="", color=T.MUTED, font_size="12sp")
         c_co.add_widget(self.lbl_res_outils)
+        c_co.add_widget(self._barre_partage())
         box.add_widget(c_co)
 
         c_sig = CarteRepliable("Signature KoraStudio")
@@ -1961,6 +2162,8 @@ class KoraStudioApp(App):
             progres(0.3)
             ok, msg, out = fonction()
             enregistrer_log(f"OUTIL {msg}")
+            if ok and out and os.path.isfile(str(out)):
+                self._exports = [str(out)]
             return ("ok", ok, msg)
 
         def fin(r):

@@ -22,13 +22,15 @@ from PIL import (Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageF
                  ImageOps, ImageStat)
 
 from maths_manuscrit import en_symboles, ligne_est_maths, trouver_police
-from moteur_korastudio import (OMNIMATH_META, _diviser_par_fond, _unique, charger_ou_reparer_image, dossier_temp,
+from moteur_korastudio import (OMNIMATH_META, _diviser_par_fond, _unique, dossier_sortie, charger_ou_reparer_image, dossier_temp,
                                encoder_image, enregistrer_log, generer_signature, nom_final,
                                scanner_document_parfait)
 
 MODES_SCAN = ["Copie fidèle (couleurs)", "Texte retapé (vrai PDF)", "Noir & blanc net", "Niveaux de gris"]
 SORTIES_SCAN = ["PDF", "Images PNG", "Texte (.txt)"]
 PAGES_SCAN = ["A4", "Taille de la photo"]
+POIDS_SCAN = ["Léger (WhatsApp)", "Normal", "Haute qualité"]
+_POIDS = {POIDS_SCAN[0]: (1600, 68), POIDS_SCAN[1]: (2600, 88), POIDS_SCAN[2]: (3600, 93)}
 POLICES_SCAN = ["Auto (sans-serif)", "Serif (Times)", "Machine à écrire"]
 DESCRIPTIONS_MODES = {
     MODES_SCAN[0]: "Garde couleurs, logos et mise en page ; efface ombres et taches. Le PDF reste consultable.",
@@ -357,6 +359,86 @@ def rendre_apercu(fond, lignes, police_choisie="Auto (sans-serif)"):
     return out
 
 
+def trouver_coins(im):
+    """Coins de la feuille [(x,y)]x4 en proportions 0..1 (haut-gauche, haut-droite, bas-droite, bas-gauche).
+
+    Retourne None si la feuille ne se distingue pas du décor.
+    """
+    g = ImageOps.grayscale(im)
+    g.thumbnail((300, 300))
+    sw, sh = g.size
+    lisse = g.filter(ImageFilter.GaussianBlur(2))
+    seuil = _otsu(lisse)
+    masque = lisse.point(lambda v: 255 if v > seuil else 0).filter(ImageFilter.MinFilter(5))
+    px = masque.load()
+    pts = [(x, y) for y in range(0, sh, 2) for x in range(0, sw, 2) if px[x, y]]
+    if len(pts) < 0.12 * (sw * sh) / 4:
+        return None
+    hg = min(pts, key=lambda p: p[0] + p[1])
+    hd = max(pts, key=lambda p: p[0] - p[1])
+    bd = max(pts, key=lambda p: p[0] + p[1])
+    bg = min(pts, key=lambda p: p[0] - p[1])
+    coins = [(hg[0] / sw, hg[1] / sh), (hd[0] / sw, hd[1] / sh), (bd[0] / sw, bd[1] / sh), (bg[0] / sw, bg[1] / sh)]
+    # aire du quadrilatère (formule du lacet) : on refuse un cadrage absurde
+    aire = abs(sum(coins[i][0] * coins[(i + 1) % 4][1] - coins[(i + 1) % 4][0] * coins[i][1] for i in range(4))) / 2
+    return coins if 0.2 <= aire <= 0.995 else None
+
+
+def _coefficients_perspective(sortie, entree):
+    """Coefficients PIL (8) pour passer des points de sortie à ceux d'entrée (élimination de Gauss)."""
+    a, b = [], []
+    for (x, y), (u, v) in zip(sortie, entree):
+        a.append([x, y, 1, 0, 0, 0, -u * x, -u * y]); b.append(u)
+        a.append([0, 0, 0, x, y, 1, -v * x, -v * y]); b.append(v)
+    n = 8
+    m = [a[i] + [b[i]] for i in range(n)]
+    for i in range(n):
+        piv = max(range(i, n), key=lambda r: abs(m[r][i]))
+        if abs(m[piv][i]) < 1e-12:
+            raise ValueError("coins alignés : cadrage impossible")
+        m[i], m[piv] = m[piv], m[i]
+        for r in range(n):
+            if r != i:
+                f = m[r][i] / m[i][i]
+                m[r] = [m[r][c] - f * m[i][c] for c in range(n + 1)]
+    return [m[i][n] / m[i][i] for i in range(n)]
+
+
+def corriger_perspective(im, coins):
+    """Remet la feuille à plat : coins en proportions 0..1, ordre HG, HD, BD, BG."""
+    w, h = im.size
+    c = [(x * w, y * h) for x, y in coins]
+    dist = lambda p, q: ((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2) ** 0.5
+    lw = int(max(dist(c[0], c[1]), dist(c[3], c[2])))
+    lh = int(max(dist(c[0], c[3]), dist(c[1], c[2])))
+    if lw < 50 or lh < 50:
+        return im
+    coef = _coefficients_perspective([(0, 0), (lw, 0), (lw, lh), (0, lh)], c)
+    return im.convert("RGB").transform((lw, lh), Image.Transform.PERSPECTIVE, coef, Image.Resampling.BICUBIC,
+                                       fillcolor=_couleur_papier(im))
+
+
+def _tourner(im, opts, chemin):
+    """Applique la rotation choisie page par page (0, 90, 180, 270 degrés dans le sens horaire)."""
+    angle = int((opts.get("rotations") or {}).get(str(chemin), 0)) % 360
+    if angle:
+        im = im.rotate(-angle, expand=True)
+    # perspective : coins choisis à la main pour cette page, sinon détection automatique si demandée
+    coins = (opts.get("coins") or {}).get(str(chemin))
+    if coins is None and opts.get("perspective"):
+        coins = trouver_coins(im)
+        if coins is not None:  # on ne touche pas une page déjà quasi droite
+            ecart = max(abs(coins[0][0] - coins[3][0]), abs(coins[1][0] - coins[2][0]),
+                        abs(coins[0][1] - coins[1][1]), abs(coins[3][1] - coins[2][1]))
+            coins = coins if ecart > 0.03 else None
+    if coins:
+        try:
+            im = corriger_perspective(im, coins)
+        except Exception:
+            pass
+    return im
+
+
 def preparer_page(im, opts, retour_mesure=False):
     """Redresse, rogne et nettoie une photo. Retourne l'image propre (mode selon opts).
 
@@ -385,7 +467,7 @@ def apercu_scan(chemin, opts, params=None):
     """Aperçu de la première page (réduite pour rester rapide). Retourne une image PIL."""
     params = params or {}
     im, _ = charger_ou_reparer_image(chemin, params.get("reparation_auto_images", True))
-    im = im.copy()
+    im = _tourner(im, opts, chemin).copy()
     im.thumbnail((1500, 1500), Image.Resampling.LANCZOS)
     page, mesure = preparer_page(im, opts, True)
     if opts.get("mode") == MODES_SCAN[1]:
@@ -415,6 +497,7 @@ def _ajouter_polices(pdf, police_choisie):
 
 
 def _jpeg(im, maxi=2600, q=88):
+    """JPEG en mémoire pour le PDF (maxi = plus grand côté en pixels)."""
     im = im.convert("RGB")
     if max(im.size) > maxi:
         im = im.copy()
@@ -431,13 +514,14 @@ def _dimension_page(im, format_page):
     return 595.28, 595.28 * im.height / im.width
 
 
-def _poser_page(pdf, page_im, lignes, noms, format_page, retaper, texte_cache):
+def _poser_page(pdf, page_im, lignes, noms, format_page, retaper, texte_cache, poids=None):
     pw, ph = _dimension_page(page_im, format_page)
     pdf.add_page(format=(pw, ph))
     w, h = page_im.size
     s = min(pw / w, ph / h)
     ox, oy = (pw - w * s) / 2, (ph - h * s) / 2
-    pdf.image(_jpeg(page_im), x=ox, y=oy, w=w * s, h=h * s, type="JPEG")
+    maxi, qualite = _POIDS.get(poids, _POIDS[POIDS_SCAN[1]])
+    pdf.image(_jpeg(page_im, maxi, qualite), x=ox, y=oy, w=w * s, h=h * s, type="JPEG")
     if not lignes or "n" not in noms:
         return
     for l in lignes:
@@ -499,14 +583,13 @@ def scanner_document(fichiers, opts, params, nom="document_scanne", progres=None
         notes.append("lecture du texte indisponible sur cet appareil : copie fidèle créée à la place")
         retaper = False
 
-    dossier = Path(params.get("dossier_export") or "")
-    if not (dossier.is_dir() and os.access(dossier, os.W_OK)):
-        dossier = Path(fichiers[0]).parent
+    dossier = dossier_sortie(Path(fichiers[0]), params)
 
     pages, textes = [], []
     for i, chemin in enumerate(fichiers):
         try:
             im, _ = charger_ou_reparer_image(chemin, True)
+            im = _tourner(im, opts, chemin)
             page, mesure = preparer_page(im, opts, True)
             lignes = []
             if moteur:
@@ -552,7 +635,7 @@ def scanner_document(fichiers, opts, params, nom="document_scanne", progres=None
         noms = _ajouter_polices(pdf, opts.get("police", POLICES_SCAN[0]))
         for fond, lignes in pages:
             _poser_page(pdf, fond, lignes, noms, opts.get("page", "A4"), retaper,
-                        bool(opts.get("texte_cache", True)))
+                        bool(opts.get("texte_cache", True)), opts.get("poids"))
         out = _unique(dossier / nom_final(nom, ".pdf"))
         pdf.output(str(out))
         sorties.append(str(out))

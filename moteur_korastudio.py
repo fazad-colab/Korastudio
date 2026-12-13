@@ -72,7 +72,7 @@ DEFAULT_CONFIG = {
     "note_pdf_taille": "11",
     "scan_mode": "Copie fidèle (couleurs)", "scan_sortie": "PDF", "scan_page": "A4",
     "scan_police": "Auto (sans-serif)", "scan_redresser": True, "scan_rogner": True,
-    "scan_ombres": True, "scan_taches": True, "scan_maths": True, "scan_texte_cache": True,
+    "scan_poids": "Normal", "scan_perspective": False, "scan_ombres": True, "scan_taches": True, "scan_maths": True, "scan_texte_cache": True,
 }
 
 # --------------------------------------------------------------------------- fichiers
@@ -842,16 +842,30 @@ def compresser_vers_taille(im, pil_fmt, octets_max, extra=None):
     return meilleur
 
 
+def dossier_ecrivable(dp):
+    """Vrai si l'on peut vraiment créer un fichier ici (os.access ment sous Android 11+)."""
+    try:
+        dp = Path(dp)
+        if not dp.is_dir():
+            return False
+        test = dp / f".ks_test_{uuid.uuid4().hex[:6]}"
+        test.write_bytes(b"1")
+        test.unlink()
+        return True
+    except Exception:
+        return False
+
+
 def dossier_sortie(p_in, params):
+    """Dossier d'export choisi, sinon dossier de la photo, sinon dossier privé de l'application."""
     d = (params or {}).get("dossier_export", "")
-    if d:
-        try:
-            dp = Path(d)
-            if dp.is_dir() and os.access(dp, os.W_OK):
-                return dp
-        except Exception:
-            pass
-    return p_in.parent
+    if d and dossier_ecrivable(d):
+        return Path(d)
+    if dossier_ecrivable(p_in.parent):
+        return p_in.parent
+    repli = dossier_donnees() / "exports"
+    repli.mkdir(parents=True, exist_ok=True)
+    return repli
 
 
 def chemin_sortie(p_in, ext, params, nom_base=None, index=None, total=1):
@@ -1536,73 +1550,6 @@ def ameliorer_document(im, niveaux_gris=True, contraste=1.4,
     return resultat
 
 
-def photos_scannees_vers_pdf(fichiers, cfg_scan, params, nom="document"):
-    """Crée un PDF signé KoraStudio à partir de photos (effet scanner optionnel).
-
-    cfg_scan :
-      - scan_actif     : bool
-      - scan_gris      : bool
-      - scan_ombres    : bool
-      - scan_contraste : float (1.0 à 2.5)
-    """
-    try:
-        from fpdf import FPDF
-    except ImportError:
-        raise ImportError("Module fpdf2 requis pour créer un PDF (pip install fpdf2)")
-
-    signature = generer_signature("SCAN")
-
-    # Dossier de sortie : dossier d'export si valide, sinon à côté de la 1re photo
-    dossier = Path(params.get("dossier_export") or "")
-    if not (dossier.is_dir() and os.access(dossier, os.W_OK)):
-        dossier = Path(fichiers[0]).parent
-    sortie = _unique(dossier / nom_final(nom, ".pdf"))
-
-    # Le PDF est signé dans ses métadonnées (subject + keywords + creator)
-    pdf = FPDF(unit="pt", format="A4")
-    pdf.set_auto_page_break(False)
-    pdf.set_creator(f"KoraStudio v{OMNIMATH_META['version']} (OmniMath)")
-    pdf.set_producer(f"KoraStudio v{OMNIMATH_META['version']}")
-    pdf.set_subject(signature)
-    pdf.set_keywords(f"KoraStudio,{signature}")
-    pdf.set_title(nom)
-
-    pages = 0
-    for chemin in fichiers:
-        try:
-            im, _etat = charger_ou_reparer_image(chemin, True)
-        except Exception as e:
-            enregistrer_log(f"SCAN->PDF ECHEC {Path(chemin).name} : {e}")
-            continue
-
-        if cfg_scan.get("scan_actif"):
-            im = ameliorer_document(
-                im,
-                niveaux_gris=bool(cfg_scan.get("scan_gris", True)),
-                contraste=float(cfg_scan.get("scan_contraste", 1.4)),
-                retirer_ombres=bool(cfg_scan.get("scan_ombres", True)),
-            )
-
-        tampon = BytesIO()
-        im.convert("RGB").save(tampon, format="JPEG", quality=88, optimize=True)
-        tampon.seek(0)
-
-        pdf.add_page()
-        page_w, page_h = 595, 842  # A4 portrait en points
-        img_w, img_h = im.size
-        ratio = min(page_w / img_w, page_h / img_h) * 0.96
-        w, h = img_w * ratio, img_h * ratio
-        pdf.image(tampon, x=(page_w - w) / 2, y=(page_h - h) / 2,
-                  w=w, h=h, type="JPEG")
-        pages += 1
-
-    if pages == 0:
-        raise ValueError("Aucune image valide à inclure dans le PDF")
-
-    pdf.output(str(sortie))
-    enregistrer_log(f"SCAN->PDF {pages} page(s) -> {sortie} | {signature}")
-    return str(sortie), signature
-    
 # --------------------------------------------------------------------------- Scanner Pro
 
 def scanner_document_parfait(im, mode_noir_blanc=True, retirer_ombres=True, supprimer_taches=True):
