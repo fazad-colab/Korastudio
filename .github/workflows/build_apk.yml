@@ -41,7 +41,35 @@ jobs:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-v3-arm64-v8a-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+          key: buildozer-v4-arm64-v8a-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+
+      # AAPT (Android) refuse certains PNG : JPEG renommé en .png, palette, 16 bits, profil ICC...
+      # On ré-encode l'icône en PNG 8 bits RGBA standard. L'apparence du logo ne change pas
+      # et le fichier du dépôt n'est pas modifié (seule la copie de la compilation l'est).
+      - name: Préparer l'icône (PNG compatible Android)
+        run: |
+          pip install pillow
+          python3 - <<'EOF'
+          import os, sys
+          from PIL import Image
+          chemin = "assets/logo.png"
+          if not os.path.isfile(chemin):
+              print(f"::error::{chemin} est introuvable : ajoutez le logo dans le dossier assets"); sys.exit(1)
+          with Image.open(chemin) as im:
+              print(f"Logo : format réel = {im.format}, mode = {im.mode}, taille = {im.size}")
+              im.load()
+              im = im.convert("RGBA")
+          if max(im.size) > 1024:
+              im.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+          if im.width != im.height:  # icône carrée : on centre sur un fond transparent, sans déformer
+              c = max(im.size)
+              toile = Image.new("RGBA", (c, c), (0, 0, 0, 0))
+              toile.paste(im, ((c - im.width) // 2, (c - im.height) // 2))
+              im = toile
+          im.save(chemin, format="PNG", optimize=True)
+          with Image.open(chemin) as v:
+              print(f"Logo ré-encodé : {v.format} {v.mode} {v.size}")
+          EOF
 
       - name: Compiler l'APK (release non signé)
         id: build
