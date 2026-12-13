@@ -9,63 +9,115 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 120
+    env:
+      HAS_KEYSTORE: ${{ secrets.KORASTUDIO_KEYSTORE_BASE64 != '' }}
 
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v5
+
+      - uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Install deps
-        run: sudo apt update && sudo apt install -y git zip unzip openjdk-17-jdk python3-pip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
+      - name: Libérer de l'espace disque
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY/CodeQL" || true
+          df -h /
 
-      - name: Install Buildozer
-        run: pip install buildozer cython==0.29.33
+      - name: Installer les dépendances système
+        run: |
+          sudo apt update
+          sudo apt install -y git zip unzip openjdk-17-jdk python3-pip autoconf libtool pkg-config \
+            zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
 
+      - name: Installer Buildozer
+        run: pip install buildozer==1.5.0 cython==0.29.33
+
+      # Pas de restore-keys : on repart d'un cache propre après un changement de spec (évite les restes d'un build cassé).
       - name: Cache Buildozer
         uses: actions/cache@v4
         with:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-cache-arm64-v8a-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
-          restore-keys: |
-            buildozer-cache-arm64-v8a-${{ runner.os }}
+          key: buildozer-v3-arm64-v8a-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
 
-      - name: Pre-build to download SDK/NDK
-        run: yes | buildozer android debug || true
-
-      - name: Install SDK 34 and Build-Tools 34.0.0
+      - name: Compiler l'APK (release non signé)
+        id: build
         run: |
-          SDK_DIR="$HOME/.buildozer/android/platform/android-sdk"
-          yes | "$SDK_DIR/tools/bin/sdkmanager" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0" || true
+          set -o pipefail
+          yes | buildozer android release 2>&1 | tee build.log
 
-      - name: Decode Keystore
+      # Affiche la VRAIE erreur sans avoir à fouiller 24 000 lignes.
+      - name: Résumé des erreurs de compilation
+        if: failure() && steps.build.outcome == 'failure'
+        run: |
+          {
+            echo '## Erreurs de compilation (extraites du log)'
+            echo '```'
+            grep -n -E "FAILURE:|What went wrong|error:|Error:|ERROR|Traceback|Exception|Could not|No matching|not found|No such file|Duplicate class|Command failed|Build failed" build.log | tail -60
+            echo '```'
+            echo '## 80 dernières lignes'
+            echo '```'
+            tail -80 build.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -n -E "FAILURE:|What went wrong|error:|Error:|Traceback|Could not|Duplicate class|Command failed" build.log \
+            | tail -8 | while read -r l; do echo "::error::${l:0:300}"; done
+
+      - name: Envoyer le log complet
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Préparer l'APK non signé
+        run: |
+          ls -la bin/
+          cp bin/*-release-unsigned.apk app-unsigned.apk || cp bin/*.apk app-unsigned.apk
+
+      - name: Trouver les outils Android
+        run: |
+          BT=$(ls -d "$HOME"/.buildozer/android/platform/android-sdk/build-tools/34.0.0 2>/dev/null || ls -d "$HOME"/.buildozer/android/platform/android-sdk/build-tools/* | tail -1)
+          echo "BT=$BT" >> "$GITHUB_ENV"
+          echo "Outils : $BT"
+
+      - name: Aligner l'APK
+        run: |
+          "$BT/zipalign" -p -f 4 app-unsigned.apk app-aligned.apk
+
+      - name: Décoder le keystore
+        if: env.HAS_KEYSTORE == 'true'
         run: echo "${{ secrets.KORASTUDIO_KEYSTORE_BASE64 }}" | base64 -d > korastudio-release.keystore
 
-      - name: Build APK Release Unsigned
-        run: buildozer android release
-
-      - name: Vérifier le Keystore
+      - name: Signer l'APK
+        if: env.HAS_KEYSTORE == 'true'
+        env:
+          KS_PASS: ${{ secrets.KORASTUDIO_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KORASTUDIO_KEY_ALIAS }}
         run: |
-          keytool -list -v -keystore korastudio-release.keystore -storepass ${{ secrets.KORASTUDIO_KEYSTORE_PASSWORD }}
-
-      - name: Signer et Aligner APK avec apksigner
-        run: |
-          ls bin/
-          cp bin/*-release-unsigned.apk app-unsigned.apk
-          ${ANDROID_SDK_ROOT}/build-tools/34.0.0/apksigner sign \
+          "$BT/apksigner" sign \
             --ks korastudio-release.keystore \
-            --ks-key-alias ${{ secrets.KORASTUDIO_KEY_ALIAS }} \
-            --ks-pass pass:${{ secrets.KORASTUDIO_KEYSTORE_PASSWORD }} \
-            --key-pass pass:${{ secrets.KORASTUDIO_KEYSTORE_PASSWORD }} \
-            --out bin/korastudio-v${{ github.run_number }}-signed.apk \
-            app-unsigned.apk
-          ${ANDROID_SDK_ROOT}/build-tools/34.0.0/apksigner verify bin/*-signed.apk
+            --ks-key-alias "$KS_ALIAS" \
+            --ks-pass env:KS_PASS \
+            --key-pass env:KS_PASS \
+            --out "bin/korastudio-v${{ github.run_number }}-signed.apk" \
+            app-aligned.apk
+          "$BT/apksigner" verify "bin/korastudio-v${{ github.run_number }}-signed.apk"
 
-      - name: Upload APK Artifact
+      - name: Publier l'APK signé
+        if: env.HAS_KEYSTORE == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: Korastudio-v${{ github.run_number }}-arm64-v8a-signed
           path: bin/*-signed.apk
+
+      - name: Publier l'APK non signé (aucun keystore configuré)
+        if: env.HAS_KEYSTORE != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Korastudio-v${{ github.run_number }}-arm64-v8a-unsigned
+          path: app-aligned.apk
