@@ -5,6 +5,12 @@ Interface Kivy ; tout le traitement est dans moteur_korastudio.py.
 """
 import os
 import random
+
+try:
+    import compat_android  # noqa: F401  (répare fontTools sur téléphone)
+except ImportError:
+    pass
+import PIL
 import threading
 from io import BytesIO
 from pathlib import Path
@@ -111,7 +117,7 @@ ASTUCES = {
         "Par défaut, une copie est créée : l'original reste intact.",
     ],
     "media": [
-        "Sans FFmpeg, seule la conversion WAV vers WAV/RAW/PCM est disponible.",
+        "Sans FFmpeg : vidéo vers images, vidéo vers audio M4A et découpe MP4 marchent grâce à Android.",
         "Vidéo vers audio : extrayez la voix d'un cours enregistré en MP3.",
         "Découpage précis : tapez 1500ms ou 0:01.500, au millième de seconde.",
         "Vidéo vers images : une image toutes les 100 ms pour animer un jeu ou une application.",
@@ -1556,7 +1562,8 @@ class KoraStudioApp(App):
         ff = ffmpeg_disponible()
         c3.add_widget(Texte(
             text=("FFmpeg détecté : tous les formats sont pris en charge." if ff else
-                  "FFmpeg absent sur cet appareil : seuls WAV (conversion et découpe) fonctionnent sans lui."),
+                  "Sans FFmpeg, Android prend en charge : vidéo vers images, vidéo vers audio (M4A), "
+                  "découpe MP4 / M4A / 3GP et WAV. MP3, MKV, AVI... demandent FFmpeg."),
             color=T.OK if ff else T.TIP, font_size="12sp"))
         self.lbl_res_media = Texte(text="", color=T.MUTED, font_size="12sp")
         c3.add_widget(self.lbl_res_media)
@@ -2256,7 +2263,8 @@ class KoraStudioApp(App):
             f"Développeur : {OMNIMATH_META['developer_name']}\n"
             f"Domaine : {OMNIMATH_META['domain']}\n"
             f"Projet lié : {OMNIMATH_META['sibling_app']}\n"
-            f"Architecture : {p['architecture_cible']}  •  100 % hors ligne"), font_size="12sp"))
+            f"Architecture : {p['architecture_cible']}  •  100 % hors ligne\n"
+            f"Pillow {PIL.__version__}"), font_size="12sp"))
         box.add_widget(c_id)
 
         c_ui = Carte("Apparence")

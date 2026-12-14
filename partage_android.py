@@ -58,13 +58,19 @@ def _activite():
 
 
 def _copier(entree, sortie):
-    """Copie un flux Java vers un autre (FileUtils sur Android 10+, sinon boucle)."""
-    from jnius import autoclass, jarray  # type: ignore
+    """Copie un flux Java vers un autre : FileUtils (Android 10+), transferTo, sinon boucle."""
+    from jnius import autoclass  # type: ignore
     try:
         autoclass("android.os.FileUtils").copy(entree, sortie)
         return
     except Exception:
         pass
+    try:
+        entree.transferTo(sortie)  # Android 13+
+        return
+    except Exception:
+        pass
+    from jnius import jarray  # type: ignore  (absent des anciens pyjnius : import seulement ici)
     tampon = jarray("b")(262144 * [0])
     while True:
         n = entree.read(tampon)

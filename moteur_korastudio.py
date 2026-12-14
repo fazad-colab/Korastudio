@@ -22,6 +22,18 @@ from PIL.PngImagePlugin import PngInfo
 
 from parametres_omnimath import OMNIMATH_META, dossier_donnees
 
+# Anciens Pillow (APK) : pas de Image.Resampling ni Image.Transform (ajoutés en 9.1) -> on les recrée.
+if not hasattr(Image, "Resampling"):
+    class _Resampling:
+        NEAREST, BOX, BILINEAR = Image.NEAREST, Image.BOX, Image.BILINEAR
+        HAMMING, BICUBIC, LANCZOS = Image.HAMMING, Image.BICUBIC, Image.LANCZOS
+    Image.Resampling = _Resampling
+if not hasattr(Image, "Transform"):
+    class _Transform:
+        AFFINE, EXTENT, PERSPECTIVE = Image.AFFINE, Image.EXTENT, Image.PERSPECTIVE
+        QUAD, MESH = Image.QUAD, Image.MESH
+    Image.Transform = _Transform
+
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 Image.MAX_IMAGE_PIXELS = 120_000_000  # évite les bombes de décompression / crash mémoire
 
@@ -1015,7 +1027,22 @@ def duree_media(chemin):
                 return c.duration / 1_000_000.0
     except Exception:
         pass
+    natif = _media_natif()
+    if natif is not None:
+        try:
+            return natif.duree(chemin)
+        except Exception:
+            pass
     return None
+
+
+def _media_natif():
+    """Module d'accès aux médias d'Android (sans FFmpeg), ou None hors Android."""
+    try:
+        import media_android
+        return media_android if media_android.disponible() else None
+    except Exception:
+        return None
 
 
 def _meta_ffmpeg(sig):
@@ -1075,7 +1102,14 @@ def couper_media(chemin, debut, fin, params=None, nom_base=None, precis=True, in
             return True, f"WAV découpé à l'échantillon près : {p_out.name}", str(p_out)
         except Exception as e:
             return False, f"Erreur découpe WAV : {e}", None
-    return False, "Découper ce format nécessite FFmpeg (absent). Seul le WAV se découpe sans FFmpeg.", None
+    natif = _media_natif()
+    if natif is not None and p_in.suffix.lower() in (".mp4", ".m4a", ".m4v", ".mov", ".3gp"):
+        ext_sortie = ".m4a" if p_in.suffix.lower() == ".m4a" else ".mp4"
+        p_out = _unique((dossier or dossier_sortie(p_in, params)) / nom_final(nom_base or p_in.stem, ext_sortie, index, total))
+        ok, msg = natif.decouper(p_in, p_out, debut, fin, "tout")
+        return (True, f"Découpé {fmt_temps(debut)} -> {fmt_temps(fin)} (Android, aux images clés) : {p_out.name}", str(p_out)) if ok else (False, msg, None)
+    return False, ("Découper ce format nécessite FFmpeg. Sans lui : WAV (précis), MP4 / M4A / 3GP (via Android, "
+                   "aux images clés)."), None
 
 
 def decouper_en_morceaux(chemin, duree_ms, debut=None, fin=None, params=None, nom_base=None, precis=True, progres=None):
@@ -1125,6 +1159,14 @@ def convertir_media_hors_ligne(chemin_entree, mode_media, format_cible, params=N
         if ok and p_out.exists():
             return True, f"Converti via FFmpeg : {p_out.name}"
         return False, "FFmpeg a refusé ce fichier (format non pris en charge ou fichier abîmé)."
+    natif = _media_natif()
+    if natif is not None and mode_media == "VIDEO_TO_AUDIO":
+        p_audio = _unique(dossier_sortie(p_in, params) / nom_final(nom_base or p_in.stem, ".m4a"))
+        ok, msg = natif.decouper(p_in, p_audio, 0.0, None, "audio")
+        if ok:
+            return True, (f"Piste audio extraite (M4A) : {p_audio.name}. "
+                          "Le MP3 et les autres formats demandent FFmpeg.")
+        return False, msg
     if p_in.suffix.lower() == ".wav" and fmt in ("wav", "raw", "pcm") and mode_media == "AUDIO_TO_AUDIO":
         try:
             with wave.open(str(p_in), "rb") as w_in:
@@ -1142,7 +1184,7 @@ def convertir_media_hors_ligne(chemin_entree, mode_media, format_cible, params=N
         except Exception as e:
             return False, f"Erreur conversion WAV : {e}"
     return False, ("Cette conversion nécessite FFmpeg, absent de cet appareil. "
-                   "Sans FFmpeg, seul WAV vers WAV/RAW/PCM est possible.")
+                   "Sans FFmpeg : WAV vers WAV/RAW/PCM, et vidéo vers audio M4A.")
 
 
 FREQUENCES = ["Toutes les X secondes", "Toutes les X millisecondes", "X images par seconde", "Nombre total d'images"]
@@ -1190,11 +1232,13 @@ def extraire_images_video(chemin, mode, valeur, debut=None, fin=None, fmt="JPG",
             ok, err = _lancer_ffmpeg(cmd)
             if not ok:
                 return False, f"FFmpeg a échoué : {err}", None
+        elif _media_natif() is not None:
+            _media_natif().extraire_frames(p_in, tmp, debut, fin_eff, pas)
         else:
             try:
                 import av  # type: ignore
             except ImportError:
-                return False, "Cette fonction nécessite FFmpeg ou PyAV (non disponibles sur cet appareil).", None
+                return False, "Cette fonction nécessite FFmpeg, PyAV ou Android (non disponibles ici).", None
             fin_av = fin_eff if fin_eff is not None else debut + pas * 2000
             with av.open(str(p_in)) as c:
                 flux, i, t = c.streams.video[0], 0, debut
