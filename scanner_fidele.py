@@ -13,6 +13,7 @@ symboles (jamais en LaTeX), à la main si une police manuscrite est installée.
 import os
 import re
 import statistics
+import tempfile
 import uuid
 from datetime import datetime
 from io import BytesIO
@@ -209,6 +210,7 @@ def _ocr_mlkit_interne(im):
     Tasks = autoclass("com.google.android.gms.tasks.Tasks")
     BitmapFactory = autoclass("android.graphics.BitmapFactory")
     tmp = dossier_temp() / f"ocr_{uuid.uuid4().hex[:10]}.jpg"
+    bmp = reco = None
     try:
         im.convert("RGB").save(tmp, format="JPEG", quality=92)
         bmp = BitmapFactory.decodeFile(str(tmp))
@@ -225,9 +227,18 @@ def _ocr_mlkit_interne(im):
                 texte = str(ligne.getText()).strip()
                 if r is not None and texte and any(c.isalnum() for c in texte):
                     lignes.append({"texte": texte, "boite": (int(r.left), int(r.top), int(r.right), int(r.bottom))})
-        bmp.recycle()
         return lignes
     finally:
+        if bmp is not None:
+            try:
+                bmp.recycle()
+            except Exception:
+                pass
+        if reco is not None:
+            try:
+                reco.close()
+            except Exception:
+                pass
         try:
             tmp.unlink()
         except Exception:
@@ -474,9 +485,9 @@ def preparer_page(im, opts, retour_mesure=False):
 
     retour_mesure=True : retourne (image nette, image sans netteté) ; la 2e sert à mesurer les couleurs.
     """
-    if im.width * im.height > 16_000_000:
+    if im.width * im.height > 8_000_000:
         im = im.copy()
-        im.thumbnail((4200, 4200), Image.Resampling.LANCZOS)
+        im.thumbnail((3200, 3200), Image.Resampling.LANCZOS)
     im = im.convert("RGB")
     if opts.get("redresser", True):
         im = redresser_page(im)
@@ -598,6 +609,15 @@ def _poser_page(pdf, page_im, lignes, noms, format_page, retaper, texte_cache, p
 
 
 def scanner_document(fichiers, opts, params, nom="document_scanne", progres=None):
+    """Crée le document en utilisant le stockage privé pour les pages PDF intermédiaires."""
+    opts = opts or {}
+    if opts.get("sortie", "PDF") == "PDF":
+        with tempfile.TemporaryDirectory(prefix="korastudio_scan_", dir=str(dossier_temp())) as temporaire:
+            return _scanner_document(fichiers, opts, params, nom, progres, Path(temporaire))
+    return _scanner_document(fichiers, opts, params, nom, progres)
+
+
+def _scanner_document(fichiers, opts, params, nom="document_scanne", progres=None, stockage_pages=None):
     """Traite les photos et écrit PDF, images ou texte.
 
     opts : mode, sortie, page, redresser, rogner, ombres, taches, maths, texte_cache, police.
@@ -620,6 +640,7 @@ def scanner_document(fichiers, opts, params, nom="document_scanne", progres=None
     dossier = dossier_sortie(Path(fichiers[0]), params)
 
     pages, textes = [], []
+    nombre_pages = 0
     for i, chemin in enumerate(fichiers):
         try:
             im, _ = charger_ou_reparer_image(chemin, True)
@@ -635,14 +656,21 @@ def scanner_document(fichiers, opts, params, nom="document_scanne", progres=None
                 fond = _effacer_texte(page, lignes)
             else:
                 fond = page
-            pages.append((fond, lignes))
+            if stockage_pages is not None:
+                chemin_page = stockage_pages / f"page_{nombre_pages + 1:04d}.jpg"
+                fond.convert("RGB").save(chemin_page, format="JPEG", quality=95)
+                pages.append((str(chemin_page), lignes))
+                del im, page, mesure, fond
+            elif sortie.startswith("Images"):
+                pages.append((fond, lignes))
+            nombre_pages += 1
             textes.append("\n".join(l["texte_final"] for l in lignes))
         except Exception as e:
             enregistrer_log(f"SCAN ECHEC {Path(chemin).name} : {e}")
             notes.append(f"{Path(chemin).name} ignorée ({e})")
         if progres:
             progres(0.9 * (i + 1) / len(fichiers))
-    if not pages:
+    if not nombre_pages:
         raise ValueError("Aucune image valide à traiter")
 
     sorties = []
@@ -667,9 +695,10 @@ def scanner_document(fichiers, opts, params, nom="document_scanne", progres=None
         pdf.set_keywords(f"KoraStudio,{signature}")
         pdf.set_title(nom)
         noms = _ajouter_polices(pdf, opts.get("police", POLICES_SCAN[0]))
-        for fond, lignes in pages:
-            _poser_page(pdf, fond, lignes, noms, opts.get("page", "A4"), retaper,
-                        bool(opts.get("texte_cache", True)), opts.get("poids"))
+        for chemin_page, lignes in pages:
+            with Image.open(chemin_page) as fond:
+                _poser_page(pdf, fond, lignes, noms, opts.get("page", "A4"), retaper,
+                            bool(opts.get("texte_cache", True)), opts.get("poids"))
         out = _unique(dossier / nom_final(nom, ".pdf"))
         pdf.output(str(out))
         sorties.append(str(out))
@@ -677,7 +706,7 @@ def scanner_document(fichiers, opts, params, nom="document_scanne", progres=None
         progres(1.0)
     scanner_document.derniers_textes = list(textes)  # lu par le classeur « Mes documents »
     scanner_document.dernieres_pages = [Path(c).name for c in fichiers]
-    resume = f"{len(pages)} page(s) • {mode}" + (f" • lecture : {moteur}" if moteur else "")
+    resume = f"{nombre_pages} page(s) • {mode}" + (f" • lecture : {moteur}" if moteur else "")
     if notes:
         resume += "\n" + "\n".join(notes[:4])
     enregistrer_log(f"SCAN {resume.splitlines()[0]} -> {sorties[0]} | {signature}")
