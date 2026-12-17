@@ -5,25 +5,21 @@ package.domain = dev.omnimath
 source.dir = .
 source.include_exts = py,png,jpg,jpeg,webp,kv,atlas,ttf,json
 source.include_patterns = assets/*
-source.exclude_exts = spec,md,yml
-# katex / node_modules / docs : fichiers du site web, inutiles dans l'APK
-source.exclude_dirs = tests,bin,.buildozer,.github,__pycache__,katex,node_modules,docs,java
+source.exclude_exts = spec,md,yml,txt
+source.exclude_dirs = tests,bin,.buildozer,.github,__pycache__,libs,scripts,ffmpeg_build,site_omnimath
 
+# Gardez ce numéro identique à OMNIMATH_META["version"] (parametres_omnimath.py) et à version.json
 version = 1.13.45
-
-# p4a installe les paquets Python purs SANS leurs dépendances : defusedxml et fonttools
-# (exigés par fpdf2) doivent donc être listés ici.
-# requests/urllib3/certifi/idna/chardet retirés : l'application est 100 % hors ligne.
-requirements = python3,kivy==2.3.0,pillow,fpdf2,defusedxml,fonttools,plyer,pyjnius,android
+# segno = QR code ; fonttools + defusedxml = dépendances de fpdf2 (p4a n'installe pas toujours les dépendances)
+requirements = python3,pillow,fpdf2,fonttools,defusedxml,segno,kivy,plyer@https://github.com/kivy/plyer/archive/master.zip,android,pyjnius,requests,urllib3,certifi,idna,chardet
 
 icon.filename = assets/logo.png
-presplash.filename = assets/logo.png
+presplash.filename = assets/presplash.png
 
 orientation = portrait
 fullscreen = 0
 
-# Aucune permission de stockage "dangereuse" requise pour le partage : les fichiers passent par MediaStore.
-android.permissions = READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,READ_MEDIA_IMAGES,READ_MEDIA_VIDEO,READ_MEDIA_AUDIO
+android.permissions = READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,READ_MEDIA_IMAGES,READ_MEDIA_VIDEO,READ_MEDIA_AUDIO,INTERNET
 
 android.api = 34
 android.minapi = 24
@@ -34,15 +30,19 @@ android.build_tools_version = 34.0.0
 android.accept_sdk_license = True
 
 android.release_artifact = apk
+android.debug = False
+android.filename = Korastudio-arm64-v8a.apk
 
+android.use_androidx = True
 android.enable_androidx = True
-# Lecture du texte hors ligne (ML Kit, modèle embarqué). WorkManager et le dossier java/ de
-# l'autre application (rappels) ont été retirés : KoraStudio n'en a pas besoin et ils cassaient la compilation.
-android.gradle_dependencies = com.google.mlkit:text-recognition:16.0.0
+# ML Kit (lecture du texte hors ligne). vision-common est listé explicitement : c'est lui qui contient InputImage.
+# (WorkManager et le dossier java/ de l'autre application ont été retirés : KoraStudio ne les utilise pas.)
+android.gradle_dependencies = androidx.core:core:1.12.0,com.google.mlkit:text-recognition:16.0.1,com.google.mlkit:vision-common:17.3.0,com.google.android.gms:play-services-tasks:18.2.0
 
-# Version stable et connue de python-for-android (l'ancienne clé android.p4a_branch n'existe pas :
-# elle était ignorée et la branche instable "master" était utilisée).
-p4a.branch = v2024.01.21
+# FFmpeg compilé par GitHub Actions (scripts/build_ffmpeg_android.sh) : livré sous le nom libffmpeg.so
+android.add_libs_arm64_v8a = libs/arm64-v8a/*.so
+
+android.p4a_branch = master
 
 [buildozer]
 log_level = 2
