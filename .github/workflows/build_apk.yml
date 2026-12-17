@@ -34,17 +34,35 @@ jobs:
       - name: Installer Buildozer
         run: pip install buildozer==1.5.0 cython==0.29.33
 
-      # Le cache est restauré ici et sauvegardé à la fin MÊME en cas d'échec : après une panne réseau,
-      # la nouvelle tentative repart de ce qui est déjà téléchargé au lieu de tout recommencer.
+      # Clé passée en v6 pour repartir d'un cache sain.
       - name: Restaurer le cache Buildozer
         uses: actions/cache/restore@v4
         with:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-v5-${{ hashFiles('buildozer.spec') }}-${{ github.run_id }}
+          key: buildozer-v6-${{ hashFiles('buildozer.spec') }}-${{ github.run_id }}
           restore-keys: |
-            buildozer-v5-${{ hashFiles('buildozer.spec') }}-
+            buildozer-v6-${{ hashFiles('buildozer.spec') }}-
+
+      # Nettoie le cache Gradle/dist si l'exécution précédente a échoué.
+      # Nettoie aussi systématiquement dists/ pour que les changements de buildozer.spec
+      # (android.gradle_dependencies) soient bien pris en compte par p4a.
+      - name: Nettoyer le cache si l'exécution précédente a échoué
+        run: |
+          PREV_STATUS=$(gh run list --repo "${{ github.repository }}" --branch "${{ github.ref_name }}" --workflow "${{ github.workflow }}" --limit 2 --json conclusion --jq '.[1].conclusion // "none"' 2>/dev/null || echo "none")
+          echo "Statut de l'exécution précédente : $PREV_STATUS"
+          if [ "$PREV_STATUS" != "success" ]; then
+            echo "Exécution précédente non réussie : nettoyage complet du cache de build et Gradle."
+            rm -rf .buildozer/android/platform/build-arm64-v8a/dists
+            rm -rf .buildozer/android/platform/build-arm64-v8a/build
+            rm -rf ~/.gradle/caches
+          else
+            echo "Exécution précédente réussie : nettoyage du dossier dists pour appliquer buildozer.spec."
+            rm -rf .buildozer/android/platform/build-arm64-v8a/dists
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       # AAPT (Android) refuse certains PNG : JPEG renommé en .png, palette, 16 bits, profil ICC...
       # On ré-encode l'icône en PNG 8 bits RGBA standard. L'apparence du logo ne change pas
@@ -64,7 +82,7 @@ jobs:
               im = im.convert("RGBA")
           if max(im.size) > 1024:
               im.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
-          if im.width != im.height:  # icône carrée : on centre sur un fond transparent, sans déformer
+          if im.width != im.height:
               c = max(im.size)
               toile = Image.new("RGBA", (c, c), (0, 0, 0, 0))
               toile.paste(im, ((c - im.width) // 2, (c - im.height) // 2))
@@ -82,11 +100,14 @@ jobs:
           reussi=0
           for essai in 1 2 3; do
             echo "=== Tentative $essai/3 ===" | tee -a build.log
+            if [ "$essai" -gt 1 ]; then
+              # En cas de nouvelle tentative, on repart d'un dossier dist propre
+              rm -rf .buildozer/android/platform/build-arm64-v8a/dists
+            fi
             if buildozer android release 2>&1 | tee -a build.log; then
               reussi=1
               break
             fi
-            # On ne recommence que pour une panne réseau (502, 504, délai dépassé...), pas pour une vraie erreur de code.
             if tail -400 build.log | grep -qE "HTTP Error 5[0-9][0-9]|Bad Gateway|Gateway Time-out|timed out|Connection reset|Temporary failure|Max retries"; then
               echo "Panne réseau détectée : nouvelle tentative dans 45 s" | tee -a build.log
               sleep 45
@@ -96,16 +117,17 @@ jobs:
           done
           [ "$reussi" = 1 ]
 
+      # On ne sauvegarde le cache QUE si le build a réussi.
+      # Une exécution échouée ne doit jamais polluer le cache de la suivante.
       - name: Sauvegarder le cache Buildozer
-        if: always()
+        if: success()
         uses: actions/cache/save@v4
         with:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-v5-${{ hashFiles('buildozer.spec') }}-${{ github.run_id }}
+          key: buildozer-v6-${{ hashFiles('buildozer.spec') }}-${{ github.run_id }}
 
-      # Affiche la VRAIE erreur sans avoir à fouiller des milliers de lignes.
       - name: Résumé des erreurs de compilation
         if: failure() && steps.build.outcome == 'failure'
         run: |
