@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "version": "1.13.45",
+  "version_min": "1.0.0",
+  "obligatoire": false,
+  "url": "https://fazad-colab.github.io/Omnimath.dev/",
+  "notes": ["Mes documents : retrouvez un scan par son texte", "Dossiers administratifs et signature", "FFmpeg intégré"]
+}
