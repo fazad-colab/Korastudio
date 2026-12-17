@@ -35,14 +35,11 @@ android.filename = Korastudio-arm64-v8a.apk
 
 android.use_androidx = True
 android.enable_androidx = True
-# ML Kit (lecture du texte hors ligne). vision-common est listé explicitement : c'est lui qui contient InputImage.
-# (WorkManager et le dossier java/ de l'autre application ont été retirés : KoraStudio ne les utilise pas.)
-android.gradle_dependencies = androidx.core:core:1.12.0,com.google.mlkit:text-recognition:16.0.1,com.google.mlkit:vision-common:17.3.0,com.google.android.gms:play-services-tasks:18.2.0,org.jetbrains.kotlin:kotlin-bom:1.8.22
 
-# Force toutes les bibliothèques Kotlin (stdlib, jdk7, jdk8) à la version 1.8.22.
-# Cela élimine les erreurs "Duplicate class kotlin.text.jdk8.*" causées par une ancienne
-# version transitive de kotlin-stdlib-jdk8 (1.6.0) tirée par ML Kit / Play Services.
-android.extra_gradle = configurations.all { resolutionStrategy.force 'org.jetbrains.kotlin:kotlin-stdlib:1.8.22', 'org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.22', 'org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22' }
+# ML Kit (lecture du texte hors ligne). vision-common est listé explicitement : c'est lui qui contient InputImage.
+# kotlin-stdlib-jdk7 et jdk8 en 1.8.22 sont ajoutés explicitement pour remplacer les versions 1.6.0
+# tirées transitivement par ML Kit / AndroidX (évite les "Duplicate class kotlin.*.jdk8.*").
+android.gradle_dependencies = androidx.core:core:1.12.0,com.google.mlkit:text-recognition:16.0.1,com.google.mlkit:vision-common:17.3.0,com.google.android.gms:play-services-tasks:18.2.0,org.jetbrains.kotlin:kotlin-stdlib:1.8.22,org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.22,org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22
 
 # FFmpeg compilé par GitHub Actions (scripts/build_ffmpeg_android.sh) : livré sous le nom libffmpeg.so
 android.add_libs_arm64_v8a = libs/arm64-v8a/*.so
