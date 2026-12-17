@@ -105,3 +105,46 @@ def ligne_est_maths(ligne):
     if len(t) < 3 or not _RE_OPS.search(t):
         return False
     return len(_RE_MOT.findall(t)) <= 1 and len(t.split()) <= 14
+
+
+# --------------------------------------------------------------------------- couverture des polices
+
+_COUVERTURE = {}
+
+
+def _table_caracteres(chemin):
+    """Ensemble des codes Unicode dessinés par une police (mis en cache), ou None si illisible."""
+    if chemin not in _COUVERTURE:
+        try:
+            from fontTools.ttLib import TTFont  # fourni avec fpdf2
+            f = TTFont(str(chemin), lazy=True)
+            _COUVERTURE[chemin] = set(f.getBestCmap().keys())
+            f.close()
+        except Exception:
+            _COUVERTURE[chemin] = None
+    return _COUVERTURE[chemin]
+
+
+def police_couvre(chemin, texte):
+    """Vrai si la police sait dessiner tous les caractères du texte (sinon : carrés vides « □ »).
+
+    Si la lecture de la police est impossible, on répond Vrai : on ne change rien au comportement d'avant.
+    """
+    if not chemin:
+        return False
+    table = _table_caracteres(str(chemin))
+    if table is None:
+        return True
+    return all(ord(c) in table or c.isspace() for c in str(texte))
+
+
+def police_pour_texte(genre, texte):
+    """Police du genre voulu si elle couvre le texte, sinon police sans-serif complète (DejaVu)."""
+    chemin = trouver_police(genre)
+    if chemin and police_couvre(chemin, texte):
+        return chemin
+    for repli in ("sans", "serif"):
+        c = trouver_police(repli)
+        if c and police_couvre(c, texte):
+            return c
+    return chemin or trouver_police("sans")

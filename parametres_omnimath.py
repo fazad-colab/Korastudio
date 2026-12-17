@@ -49,6 +49,8 @@ PARAMETRES_DEFAUT = {
     "format_video_defaut": "MP4",
     "qualite_defaut": 90,
     "fond_visible_v2": True,
+    "mise_a_jour_auto": True,
+    "derniere_verif_maj": 0.0,
 }
 
 FORMATS_IMAGE_VALIDES = ("PNG", "JPG", "JPEG", "WEBP", "BMP", "TIFF", "GIF", "ICO")

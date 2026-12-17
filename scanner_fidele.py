@@ -21,22 +21,24 @@ from pathlib import Path
 from PIL import (Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageFont,
                  ImageOps, ImageStat)
 
-from maths_manuscrit import en_symboles, ligne_est_maths, trouver_police
+from maths_manuscrit import en_symboles, ligne_est_maths, police_couvre, police_pour_texte, trouver_police
 from moteur_korastudio import (OMNIMATH_META, _diviser_par_fond, _unique, dossier_sortie, charger_ou_reparer_image, dossier_temp,
                                encoder_image, enregistrer_log, generer_signature, nom_final,
                                scanner_document_parfait)
 
-MODES_SCAN = ["Copie fidèle (couleurs)", "Texte retapé (vrai PDF)", "Noir & blanc net", "Niveaux de gris"]
+MODES_SCAN = ["Copie fidèle (couleurs)", "Texte retapé (vrai PDF)", "Noir & blanc net", "Niveaux de gris",
+              "Économie d'encre (impression)"]
 SORTIES_SCAN = ["PDF", "Images PNG", "Texte (.txt)"]
 PAGES_SCAN = ["A4", "Taille de la photo"]
-POIDS_SCAN = ["Léger (WhatsApp)", "Normal", "Haute qualité"]
-_POIDS = {POIDS_SCAN[0]: (1600, 68), POIDS_SCAN[1]: (2600, 88), POIDS_SCAN[2]: (3600, 93)}
+POIDS_SCAN = ["Léger (WhatsApp)", "Normal", "Haute qualité", "Ultra léger (économie de données)"]
+_POIDS = {POIDS_SCAN[0]: (1600, 68), POIDS_SCAN[1]: (2600, 88), POIDS_SCAN[2]: (3600, 93), POIDS_SCAN[3]: (1100, 52)}
 POLICES_SCAN = ["Auto (sans-serif)", "Serif (Times)", "Machine à écrire"]
 DESCRIPTIONS_MODES = {
     MODES_SCAN[0]: "Garde couleurs, logos et mise en page ; efface ombres et taches. Le PDF reste consultable.",
     MODES_SCAN[1]: "Réécrit le texte en vrai texte PDF, à la même place. Idéal pour réimprimer un sujet abîmé.",
     MODES_SCAN[2]: "Texte noir sur fond blanc pur : le plus économique en encre.",
     MODES_SCAN[3]: "Comme la copie fidèle, mais en niveaux de gris.",
+    MODES_SCAN[4]: "Gris clair, fonds colorés effacés : le texte reste lisible et l'imprimante consomme peu d'encre.",
 }
 
 
@@ -156,10 +158,24 @@ def nettoyer_couleur(im, ombres=True, taches=True, nettete=True):
     return rgb
 
 
+def economie_encre(im, ombres=True, taches=True):
+    """Version « à imprimer pas cher » : niveaux de gris, aplats clairs effacés, traits adoucis."""
+    propre = nettoyer_couleur(im, ombres, taches, nettete=False)
+    g = ImageOps.grayscale(propre)
+    # tout ce qui est déjà clair (fonds colorés, cadres pâles) devient blanc ; le reste est éclairci
+    g = g.point(lambda v: 255 if v >= 200 else int(255 - (255 - v) * 0.78))
+    return g.filter(ImageFilter.UnsharpMask(radius=1.0, percent=90, threshold=3)).convert("RGB")
+
+
 # --------------------------------------------------------------------------- lecture du texte (OCR hors ligne)
 
 def ocr_disponible():
     """Nom du moteur de lecture utilisable, ou None."""
+    try:
+        import compat_android
+        compat_android.precharger_classes_java()  # sans effet dans un thread : voir compat_android
+    except Exception:
+        pass
     try:
         from jnius import autoclass  # type: ignore
         autoclass("com.google.mlkit.vision.text.TextRecognition")
@@ -176,6 +192,16 @@ def ocr_disponible():
 
 
 def _ocr_mlkit(im):
+    try:
+        return _ocr_mlkit_interne(im)
+    except Exception as e:
+        if "ClassNotFound" in str(e) or "NoClassDef" in str(e):
+            raise RuntimeError("le module de lecture ML Kit n'est pas accessible depuis ce traitement "
+                               "(mettez l'application à jour)") from e
+        raise
+
+
+def _ocr_mlkit_interne(im):
     from jnius import autoclass  # type: ignore
     TextRecognition = autoclass("com.google.mlkit.vision.text.TextRecognition")
     Options = autoclass("com.google.mlkit.vision.text.latin.TextRecognizerOptions")
@@ -338,7 +364,11 @@ def rendre_apercu(fond, lignes, police_choisie="Auto (sans-serif)"):
     for l in lignes:
         x1, y1, x2, y2 = l["boite"]
         h = max(6, y2 - y1)
-        chemin = (trouver_police("manuscrit") if l["manuscrit"] else None) or _chemin_police("", l["gras"], police_choisie)
+        chemin = None
+        if l["manuscrit"]:
+            man = trouver_police("manuscrit")
+            chemin = man if man and police_couvre(man, l["texte_final"]) else None  # sinon carrés « □ »
+        chemin = chemin or _chemin_police("", l["gras"], police_choisie)
         taille_h = max(8, int(h * 0.92))
 
         def police_de(t):
@@ -456,6 +486,9 @@ def preparer_page(im, opts, retour_mesure=False):
     if mode == MODES_SCAN[2]:
         nb = scanner_document_parfait(im, True, opts.get("ombres", True), opts.get("taches", True))
         return (nb, nb) if retour_mesure else nb
+    if mode == MODES_SCAN[4]:
+        eco = economie_encre(im, opts.get("ombres", True), opts.get("taches", True))
+        return (eco, eco) if retour_mesure else eco
     propre = nettoyer_couleur(im, opts.get("ombres", True), opts.get("taches", True), nettete=False)
     if mode == MODES_SCAN[3]:
         propre = ImageOps.grayscale(propre).convert("RGB")
@@ -527,9 +560,10 @@ def _poser_page(pdf, page_im, lignes, noms, format_page, retaper, texte_cache, p
     for l in lignes:
         x1, y1, x2, y2 = l["boite"]
         hl = max(4, y2 - y1)
-        genre = "m" if (retaper and l["manuscrit"] and "m" in noms) else ("g" if (l["gras"] and "g" in noms) else "n")
-        taille_h = max(4.0, hl * s * 0.9)
         texte = l["texte_final"] if retaper else l["texte"]
+        man_ok = "m" in noms and police_couvre(trouver_police("manuscrit"), texte)
+        genre = "m" if (retaper and l["manuscrit"] and man_ok) else ("g" if (l["gras"] and "g" in noms) else "n")
+        taille_h = max(4.0, hl * s * 0.9)
         try:
             pdf.set_font(noms[genre], size=taille_h)
             largeur = pdf.get_string_width(texte)
@@ -641,8 +675,14 @@ def scanner_document(fichiers, opts, params, nom="document_scanne", progres=None
         sorties.append(str(out))
     if progres:
         progres(1.0)
+    scanner_document.derniers_textes = list(textes)  # lu par le classeur « Mes documents »
+    scanner_document.dernieres_pages = [Path(c).name for c in fichiers]
     resume = f"{len(pages)} page(s) • {mode}" + (f" • lecture : {moteur}" if moteur else "")
     if notes:
         resume += "\n" + "\n".join(notes[:4])
     enregistrer_log(f"SCAN {resume.splitlines()[0]} -> {sorties[0]} | {signature}")
     return sorties, signature, resume
+
+
+scanner_document.derniers_textes = []
+scanner_document.dernieres_pages = []

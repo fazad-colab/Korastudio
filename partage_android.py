@@ -127,6 +127,49 @@ def publier_telechargements(chemins):
         return False, f"Enregistrement impossible : {e}"
 
 
+def _ouvrir_choix(act, intent, titre="Partager avec…"):
+    """Ouvre le sélecteur d'applications d'Android.
+
+    createChooser demande un CharSequence Java : une simple chaîne Python est refusée par pyjnius
+    (« No static methods called createChooser »). On la convertit donc explicitement.
+    """
+    from jnius import autoclass, cast  # type: ignore
+    Intent = autoclass("android.content.Intent")
+    try:
+        titre_java = cast("java.lang.CharSequence", autoclass("java.lang.String")(titre))
+        act.startActivity(Intent.createChooser(intent, titre_java))
+    except Exception:
+        act.startActivity(intent)  # repli : la boîte de choix d'Android s'ouvre quand même
+
+
+def partager_texte(texte, paquet=None, sujet=None):
+    """Partage un texte (invitation, lien). paquet : 'whatsapp', 'business' ou None. Retourne (ok, message)."""
+    if not est_android():
+        return False, "Le partage direct fonctionne sur le téléphone Android."
+    try:
+        from jnius import autoclass  # type: ignore
+        Intent = autoclass("android.content.Intent")
+        intent = Intent(Intent.ACTION_SEND)
+        intent.setType("text/plain")
+        intent.putExtra(Intent.EXTRA_TEXT, str(texte))
+        if sujet:
+            intent.putExtra(Intent.EXTRA_SUBJECT, str(sujet))
+        act = _activite()
+        if paquet in PAQUETS:
+            intent.setPackage(PAQUETS[paquet])
+            try:
+                act.startActivity(intent)
+                return True, "WhatsApp" + (" Business" if paquet == "business" else "") + " ouvert."
+            except Exception:
+                intent.setPackage(None)
+                _ouvrir_choix(act, intent)
+                return True, "Cette application WhatsApp est introuvable : choisissez une autre application."
+        _ouvrir_choix(act, intent)
+        return True, "Choisissez l'application de partage."
+    except Exception as e:
+        return False, f"Partage impossible : {e}"
+
+
 def partager(chemins, paquet=None):
     """Partage un ou plusieurs fichiers. paquet : 'whatsapp', 'business' ou None (choix libre).
 
@@ -169,9 +212,9 @@ def partager(chemins, paquet=None):
                 return True, "Envoi vers WhatsApp" + (" Business" if paquet == "business" else "") + " ouvert."
             except Exception:
                 intent.setPackage(None)  # application absente : on propose le choix libre
-                act.startActivity(Intent.createChooser(intent, "Partager avec…"))
+                _ouvrir_choix(act, intent)
                 return True, "Cette application WhatsApp est introuvable : choisissez une autre application."
-        act.startActivity(Intent.createChooser(intent, "Partager avec…"))
+        _ouvrir_choix(act, intent)
         return True, "Choisissez l'application de partage."
     except Exception as e:
         return False, f"Partage impossible : {e}"

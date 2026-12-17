@@ -530,7 +530,13 @@ def generer_signature(operation="CONVERT"):
     ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     corps = f"KORASTUDIO|v{OMNIMATH_META['version']}|OmniMath|fazad-colab|{operation}|{uid}|{ts}"
     ctrl = hashlib.sha256((corps + SIGN_SECRET).encode()).hexdigest()[:10].upper()
-    return f"{corps}|{ctrl}"
+    sig = f"{corps}|{ctrl}"
+    try:                                   # compte en ligne facultatif : mémorise la signature si connecté
+        from serveur_en_ligne import mettre_en_file
+        mettre_en_file(sig)
+    except Exception:
+        pass
+    return sig
 
 
 _RE_SIG = re.compile(rb"KORASTUDIO\|v[\d.]+\|OmniMath\|fazad-colab\|[A-Z_]+\|[0-9A-F]{10}\|"
@@ -971,8 +977,17 @@ def photos_vers_pdf(chemins, cfg, params=None, nom_base=None):
 
 # --------------------------------------------------------------------------- audio / vidéo
 
+def _programme(nom):
+    """ffmpeg / ffprobe : version embarquée dans l'APK, sinon celle du système, sinon None."""
+    try:
+        import ffmpeg_android
+        return ffmpeg_android.trouver(nom)
+    except Exception:
+        return shutil.which(nom)
+
+
 def ffmpeg_disponible():
-    return shutil.which("ffmpeg") is not None
+    return _programme("ffmpeg") is not None
 
 
 def parse_temps(texte):
@@ -1007,7 +1022,7 @@ def fmt_temps(sec):
 
 def duree_media(chemin):
     """Durée en secondes (ffprobe, sinon WAV natif, sinon PyAV) ou None."""
-    fp = shutil.which("ffprobe")
+    fp = _programme("ffprobe")
     if fp:
         try:
             r = subprocess.run([fp, "-v", "error", "-show_entries", "format=duration", "-of",
@@ -1084,7 +1099,7 @@ def couper_media(chemin, debut, fin, params=None, nom_base=None, precis=True, in
     nom = nom_final(nom_base or p_in.stem, ext, index, total)
     p_out = _unique((dossier or dossier_sortie(p_in, params)) / nom)
     sig = generer_signature("CUT")
-    ff = shutil.which("ffmpeg")
+    ff = _programme("ffmpeg")
     if ff:
         cmd = [ff, "-y", "-ss", f"{debut:.3f}", "-i", str(p_in)]
         if fin is not None:
@@ -1149,16 +1164,30 @@ def convertir_media_hors_ligne(chemin_entree, mode_media, format_cible, params=N
     fmt = format_cible.lower().lstrip(".")
     p_out = _unique(dossier_sortie(p_in, params) / nom_final(nom_base or p_in.stem, "." + fmt))
     sig = generer_signature(mode_media)
-    ff = shutil.which("ffmpeg")
+    ff = _programme("ffmpeg")
     if ff:
         cmd = [ff, "-y", "-i", str(p_in)]
         if mode_media == "VIDEO_TO_AUDIO":
             cmd.append("-vn")
+        try:
+            import ffmpeg_android
+            if ffmpeg_android.embarque():  # notre build : codecs choisis explicitement
+                opts, erreur = ffmpeg_android.options_sortie(mode_media, fmt)
+                if erreur:
+                    return False, erreur
+                cmd += opts
+        except Exception:
+            pass
         cmd += _meta_ffmpeg(sig) + [str(p_out)]
         ok, err = _lancer_ffmpeg(cmd, 1800)
         if ok and p_out.exists():
             return True, f"Converti via FFmpeg : {p_out.name}"
-        return False, "FFmpeg a refusé ce fichier (format non pris en charge ou fichier abîmé)."
+        try:
+            p_out.unlink()  # pas de fichier vide ou à moitié écrit
+        except Exception:
+            pass
+        detail = (err or "").strip().splitlines()[-1:] or [""]
+        return False, "FFmpeg a refusé ce fichier (format non pris en charge ou fichier abîmé). " + detail[0][:160]
     natif = _media_natif()
     if natif is not None and mode_media == "VIDEO_TO_AUDIO":
         p_audio = _unique(dossier_sortie(p_in, params) / nom_final(nom_base or p_in.stem, ".m4a"))
@@ -1222,7 +1251,7 @@ def extraire_images_video(chemin, mode, valeur, debut=None, fin=None, fmt="JPG",
             return False, "Plus de 5000 images demandées : augmentez l'intervalle.", None
     tmp = Path(tempfile.mkdtemp(prefix="frames_", dir=str(dossier_temp())))
     try:
-        ff = shutil.which("ffmpeg")
+        ff = _programme("ffmpeg")
         if ff:
             vf = f"fps=1/{pas:.6f}" + (f",scale={int(largeur)}:-2" if largeur else "")
             cmd = [ff, "-y", "-ss", f"{debut:.3f}", "-i", str(p_in)]
@@ -1359,6 +1388,11 @@ def exporter_pdf_notes(titre, texte, nom, taille, params=None, police_ttf=None,
         if est_maths:
             ligne = en_symboles(ligne)
         if est_maths and police_manuscrit:
+            from maths_manuscrit import police_couvre
+            manuscrit_ok = police_couvre(police_manuscrit, ligne)  # sinon carrés « □ » (∈, ∪, →...)
+        else:
+            manuscrit_ok = False
+        if est_maths and police_manuscrit and manuscrit_ok:
             pdf.set_font("KSH", size=taille + 2)
         else:
             pdf.set_font(pdf.nom_police, size=taille)

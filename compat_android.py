@@ -34,3 +34,43 @@ def reparer_fonttools():
 
 
 reparer_fonttools()
+
+
+# --------------------------------------------------------------------------- classes Java et threads
+# Sur Android, les threads créés par Python (threading.Thread) ne voient PAS les classes de
+# l'application (ML Kit, Google Tasks...) : « ClassNotFoundException: ...InputImage ». pyjnius garde
+# en mémoire les classes déjà chargées : il suffit donc de les charger une fois depuis le thread
+# principal, au démarrage. C'est ce que fait precharger_classes_java().
+CLASSES_JAVA = (
+    "org.kivy.android.PythonActivity",
+    "com.google.android.gms.tasks.Task",
+    "com.google.android.gms.tasks.Tasks",
+    "com.google.mlkit.vision.common.InputImage",
+    "com.google.mlkit.vision.text.TextRecognition",
+    "com.google.mlkit.vision.text.TextRecognizer",
+    "com.google.mlkit.vision.text.latin.TextRecognizerOptions",
+    "com.google.mlkit.vision.text.Text",
+    "com.google.mlkit.vision.text.Text$TextBlock",
+    "com.google.mlkit.vision.text.Text$Line",
+    "com.google.mlkit.vision.text.Text$Element",
+    "android.graphics.BitmapFactory",
+    "android.graphics.Rect",
+    "android.speech.tts.TextToSpeech",
+    "android.os.Build$VERSION",
+)
+
+
+def precharger_classes_java():
+    """À appeler UNE fois depuis le thread principal. Retourne (chargées, manquantes)."""
+    try:
+        from jnius import autoclass  # type: ignore
+    except Exception:
+        return 0, []
+    ok, manque = 0, []
+    for nom in CLASSES_JAVA:
+        try:
+            autoclass(nom)
+            ok += 1
+        except Exception:
+            manque.append(nom)
+    return ok, manque
