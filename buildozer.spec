@@ -37,7 +37,8 @@ android.use_androidx = True
 android.enable_androidx = True
 # ML Kit (lecture du texte hors ligne). vision-common est listé explicitement : c'est lui qui contient InputImage.
 # (WorkManager et le dossier java/ de l'autre application ont été retirés : KoraStudio ne les utilise pas.)
-android.gradle_dependencies = androidx.core:core:1.12.0,com.google.mlkit:text-recognition:16.0.1,com.google.mlkit:vision-common:17.3.0,com.google.android.gms:play-services-tasks:18.2.0
+android.gradle_dependencies = androidx.core:core:1.12.0,com.google.mlkit:text-recognition:16.0.1,com.google.mlkit:vision-common:17.3.0,com.google.android.gms:play-services-tasks:18.2.0,org.jetbrains.kotlin:kotlin-bom:1.8.22
+
 
 # FFmpeg compilé par GitHub Actions (scripts/build_ffmpeg_android.sh) : livré sous le nom libffmpeg.so
 android.add_libs_arm64_v8a = libs/arm64-v8a/*.so
