@@ -9,7 +9,7 @@ source.exclude_exts = spec,md,yml,txt
 source.exclude_dirs = tests,bin,.buildozer,.github,__pycache__,libs,scripts,ffmpeg_build,site_omnimath
 
 # Gardez ce numéro identique à OMNIMATH_META["version"] (parametres_omnimath.py) et à version.json
-version = 1.13.45
+version = 1.14.0
 # VERSIONS FIGÉES (identiques au build 80 qui a réussi). Ne les changer qu'un par un, en testant.
 # Recettes p4a (python3 3.14.2, kivy 2.3.1, pyjnius 1.7.0, Pillow 11.3.0, SDL2 2.30.11...) : figées par android.p4a_branch plus bas.
 # Paquets pip purs : versions exactes (p4a les installe avec --no-deps, donc on liste aussi les dépendances).
