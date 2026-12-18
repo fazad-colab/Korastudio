@@ -6,7 +6,43 @@ on:
   workflow_dispatch:
 
 jobs:
+  # ------------------------------------------------------------------ FFmpeg (indépendant, mis en cache)
+  ffmpeg:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache FFmpeg compilé
+        id: cache_ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: libs/arm64-v8a/libffmpeg.so
+          key: ffmpeg-android-arm64-${{ hashFiles('scripts/build_ffmpeg_android.sh') }}
+
+      - name: Télécharger le NDK r25b
+        if: steps.cache_ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 5 -o ndk.zip https://dl.google.com/android/repository/android-ndk-r25b-linux.zip
+          unzip -q ndk.zip -d "$HOME/ndk"
+          echo "NDK_DIR=$HOME/ndk/android-ndk-r25b" >> "$GITHUB_ENV"
+
+      - name: Compiler FFmpeg (arm64-v8a)
+        if: steps.cache_ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update && sudo apt-get install -y make yasm pkg-config
+          bash scripts/build_ffmpeg_android.sh "$NDK_DIR"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-arm64
+          path: libs/arm64-v8a/libffmpeg.so
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ APK
   build:
+    needs: ffmpeg
+    if: ${{ always() }}   # l'APK est construit même si FFmpeg échoue (l'app marche alors sans lui)
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     env:
@@ -19,6 +55,22 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
+
+      - name: Récupérer FFmpeg
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-arm64
+          path: libs/arm64-v8a
+
+      - name: FFmpeg présent ?
+        run: |
+          mkdir -p libs/arm64-v8a
+          if [ -f libs/arm64-v8a/libffmpeg.so ]; then
+            echo "FFmpeg embarqué : $(du -h libs/arm64-v8a/libffmpeg.so | cut -f1)"
+          else
+            echo "::warning::FFmpeg indisponible : l'APK sera construit sans lui."
+          fi
 
       - name: Libérer de l'espace disque
         run: |
@@ -34,16 +86,16 @@ jobs:
       - name: Installer Buildozer
         run: pip install buildozer==1.5.0 cython==0.29.33
 
-      # Clé passée en v6 pour repartir d'un cache sain.
+      # Clé passée en v7 (versions figées) pour repartir d'un cache sain.
       - name: Restaurer le cache Buildozer
         uses: actions/cache/restore@v4
         with:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-v6-${{ hashFiles('buildozer.spec') }}-${{ github.run_id }}
+          key: buildozer-v7-${{ hashFiles('buildozer.spec') }}-${{ github.run_id }}
           restore-keys: |
-            buildozer-v6-${{ hashFiles('buildozer.spec') }}-
+            buildozer-v7-${{ hashFiles('buildozer.spec') }}-
 
       # Nettoie le cache Gradle/dist si l'exécution précédente a échoué.
       # Nettoie aussi systématiquement dists/ pour que les changements de buildozer.spec
@@ -117,6 +169,19 @@ jobs:
           done
           [ "$reussi" = 1 ]
 
+      # Garde-fou : signale (sans bloquer) une version inattendue. Avec un cache réutilisé, certains téléchargements n'apparaissent pas dans le log : c'est normal.
+      - name: Vérifier les versions utilisées
+        run: |
+          sed 's/\x1b\[[0-9;]*m//g' build.log > build.clean.log
+          for motif in "cpython/archive/refs/tags/v3.14.2.tar.gz" "kivy/archive/2.3.1.zip" "pyjnius/archive/1.7.0.zip" "Pillow/archive/11.3.0.tar.gz" "Found NDK version 25b" "fpdf2-2.9.0" "fonttools-4.69.1" "plyer-2.1.0"; do
+            if grep -q "$motif" build.clean.log; then echo "OK   $motif"; else echo "::warning::Non retrouvé dans le log (cache réutilisé ?) : $motif"; fi
+          done
+
+      - name: Vérifier que FFmpeg est dans l'APK
+        run: |
+          apk=$(ls bin/*-release-unsigned.apk | head -1)
+          if unzip -l "$apk" | grep -q "libffmpeg.so"; then echo "OK  libffmpeg.so présent dans l'APK"; else echo "::warning::libffmpeg.so absent de l'APK"; fi
+
       # On ne sauvegarde le cache QUE si le build a réussi.
       # Une exécution échouée ne doit jamais polluer le cache de la suivante.
       - name: Sauvegarder le cache Buildozer
@@ -126,7 +191,7 @@ jobs:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-v6-${{ hashFiles('buildozer.spec') }}-${{ github.run_id }}
+          key: buildozer-v7-${{ hashFiles('buildozer.spec') }}-${{ github.run_id }}
 
       - name: Résumé des erreurs de compilation
         if: failure() && steps.build.outcome == 'failure'
