@@ -10,8 +10,11 @@ source.exclude_dirs = tests,bin,.buildozer,.github,__pycache__,libs,scripts,ffmp
 
 # Gardez ce numéro identique à OMNIMATH_META["version"] (parametres_omnimath.py) et à version.json
 version = 1.13.45
-# segno = QR code ; fonttools + defusedxml = dépendances de fpdf2 (p4a n'installe pas toujours les dépendances)
-requirements = python3,pillow,fpdf2,fonttools,defusedxml,segno,kivy,plyer@https://github.com/kivy/plyer/archive/master.zip,android,pyjnius,requests,urllib3,certifi,idna,chardet
+# VERSIONS FIGÉES (identiques au build 80 qui a réussi). Ne les changer qu'un par un, en testant.
+# Recettes p4a (python3 3.14.2, kivy 2.3.1, pyjnius 1.7.0, Pillow 11.3.0, SDL2 2.30.11...) : figées par android.p4a_branch plus bas.
+# Paquets pip purs : versions exactes (p4a les installe avec --no-deps, donc on liste aussi les dépendances).
+# plyer 2.1.0 (version publiée) remplace l'archive "master" qui changeait à chaque build.
+requirements = python3,kivy,pillow,android,pyjnius,plyer==2.1.0,fpdf2==2.9.0,fonttools==4.69.1,defusedxml==0.7.1,segno==1.6.6,requests==2.34.2,urllib3==2.8.1,certifi==2026.11.20,idna==3.22,chardet==7.7.0,six==1.17.0,filetype==1.2.0
 
 icon.filename = assets/logo.png
 presplash.filename = assets/presplash.png
@@ -44,7 +47,9 @@ android.gradle_dependencies = androidx.core:core:1.12.0,com.google.mlkit:text-re
 # FFmpeg compilé par GitHub Actions (scripts/build_ffmpeg_android.sh) : livré sous le nom libffmpeg.so
 android.add_libs_arm64_v8a = libs/arm64-v8a/*.so
 
-android.p4a_branch = master
+# Étiquette (tag) de python-for-android : jamais « master », qui change sans prévenir.
+# v2026.05.09 = Python 3.14.2, Kivy 2.3.1, pyjnius 1.7.0, NDK 25 obligatoire.
+android.p4a_branch = v2026.05.09
 
 [buildozer]
 log_level = 2
