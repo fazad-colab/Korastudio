@@ -65,6 +65,15 @@ from ui_pro import (T, appliquer_theme, police_pour, Popup, Texte, Carte, CarteR
                     Tuile, LigneMenu, OngletNav, Icone, Barre, champ, liste, ligne, ligne_switch, curseur_reglable,
                     surface, icone)
 from ui_selecteur import SelecteurPopup
+import formats_fichiers as FF
+from ui_apercu import LecteurAudio, ouvrir_apercu
+from ui_bibliotheque import EcranBibliotheque
+from ui_fond import texture_fond
+from ui_vignettes import BandeVignettes
+
+# Formats proposés à l'import : tout ce que l'application sait ouvrir (plus de 60 formats d'image, 120 d'audio/vidéo).
+EXT_IMAGES = sorted(set(EXT_IMAGES) | {f"*.{e}" for e in FF.IMAGES if FF.affichable_par_pil(f"x.{e}")})
+EXT_MEDIA = FF.motifs("audio") + FF.motifs("video")
 
 
 def _f(valeur, defaut):
@@ -573,6 +582,11 @@ class KoraStudioApp(App):
 
     def _touche(self, _win, key, *_):
         if key == 27:  # bouton retour Android
+            ouverts = [w for w in Window.children if isinstance(w, ModalView)]
+            if ouverts:  # une fenêtre (aperçu, sélecteur, menu) est ouverte : on ferme d'abord celle-là
+                haut = ouverts[0]
+                getattr(haut, "fermer", haut.dismiss)()
+                return True
             if self.onglet in ("reglages", "admin"):
                 self._changer_onglet("outils")
                 return True
@@ -593,7 +607,7 @@ class KoraStudioApp(App):
         self._tex_fond = None
         if self.bg_path:
             try:
-                self._tex_fond = CoreImage(self.bg_path).texture
+                self._tex_fond = texture_fond(self.bg_path, self.params_app.get("theme_sombre", True))
             except Exception:
                 self._tex_fond = None
         with racine.canvas.before:
@@ -653,6 +667,7 @@ class KoraStudioApp(App):
         self.ecran_reglages = self._ecran_reglages()
         self.ecran_classeur = self._ecran_classeur()
         self.ecran_admin = self._ecran_admin()
+        self.ecran_biblio = EcranBibliotheque(self)
         racine.add_widget(self.zone_ecran)
 
         # ---- astuce discrète
@@ -678,7 +693,8 @@ class KoraStudioApp(App):
         nav.bind(pos=maj_nav, size=maj_nav)
         self.nav_btns = {}
         for cle, txt, ic in (("scanner", "Scanner", "scan"), ("photo", "Photos", "image"),
-                             ("media", "Média", "media"), ("pdf", "Notes", "note"), ("outils", "Plus", "grille")):
+                             ("media", "Média", "media"), ("biblio", "Fichiers", "dossier"),
+                             ("pdf", "Notes", "note"), ("outils", "Plus", "grille")):
             b = OngletNav(txt, ic)
             b.bind(on_release=lambda _b, k=cle: self._changer_onglet(k))
             self.nav_btns[cle] = b
@@ -687,6 +703,8 @@ class KoraStudioApp(App):
 
         self._changer_onglet(self.onglet)
         self._maj_infos_visu()
+        self._sync_photos()
+        self._maj_liste_scan()
         self._afficher_maj()
         return racine
 
@@ -705,7 +723,7 @@ class KoraStudioApp(App):
         """Recharge l'image de fond sans reconstruire l'interface."""
         self.bg_path, self.logo_path = preparer_assets()
         try:
-            self._tex_fond = CoreImage(self.bg_path).texture if self.bg_path else None
+            self._tex_fond = texture_fond(self.bg_path, self.params_app.get("theme_sombre", True)) if self.bg_path else None
         except Exception:
             self._tex_fond = None
         self._rect_art.texture = self._tex_fond
@@ -754,9 +772,11 @@ class KoraStudioApp(App):
         self.zone_ecran.add_widget({
             "scanner": self.ecran_scanner, "photo": self.ecran_photo, "media": self.ecran_media,
             "pdf": self.ecran_pdf, "outils": self.ecran_outils, "reglages": self.ecran_reglages,
-            "classeur": self.ecran_classeur, "admin": self.ecran_admin}[nom])
+            "classeur": self.ecran_classeur, "admin": self.ecran_admin, "biblio": self.ecran_biblio}[nom])
         if nom == "classeur":
             self._maj_classeur()
+        if nom == "biblio":
+            self.ecran_biblio.a_l_ouverture()
         self._astuce_suivante()
 
     def _astuce_suivante(self):
@@ -854,6 +874,9 @@ class KoraStudioApp(App):
         c1 = Carte("Mes photos", icone_nom="image")
         self.lbl_photos = Texte(text="Aucune photo importée.", color=T.MUTED, font_size="13sp")
         c1.add_widget(self.lbl_photos)
+        self.bande_photos = BandeVignettes(on_ordre=self._ordre_photos, on_ouvrir=self._ouvrir_photo_grand,
+                                           on_retirer=self._retirer_photo)
+        c1.add_widget(self.bande_photos)
         rang = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(6))
         b_imp = BoutonPro(text="Importer", variante="primaire", icone_nom="plus")
         b_imp.bind(on_press=self._ouvrir_import_photos)
@@ -1113,6 +1136,7 @@ class KoraStudioApp(App):
         if nouveaux:
             self.index_apercu = len(self.fichiers_photo) - len(nouveaux)
         self.lbl_photos.text = f"{len(self.fichiers_photo)} photo(s) importée(s)."
+        self._sync_photos()
         self._maj_infos_visu()
 
     def _vider_photos(self, *_):
@@ -1120,7 +1144,45 @@ class KoraStudioApp(App):
         self._miniatures.clear()
         self.index_apercu = 0
         self.lbl_photos.text = "Aucune photo importée."
+        self._sync_photos()
         self._maj_infos_visu()
+
+    # --- vignettes : voir, agrandir, réordonner
+    def _sync_photos(self):
+        if not hasattr(self, "bande_photos"):
+            return
+        self.bande_photos.definir(self.fichiers_photo)
+        if self.fichiers_photo:
+            self.lbl_photos.text = (f"{len(self.fichiers_photo)} photo(s). Touchez pour agrandir ; "
+                                    "maintenez puis glissez pour changer l'ordre.")
+
+    def _ordre_photos(self, ordre):
+        courante = self.fichiers_photo[self.index_apercu] if self.fichiers_photo else None
+        self.fichiers_photo[:] = ordre
+        if courante in ordre:
+            self.index_apercu = ordre.index(courante)
+        self._maj_infos_visu()
+
+    def _ouvrir_photo_grand(self, chemin):
+        ouvrir_apercu(chemin, on_modifie=lambda nouveau, ancien=chemin: self._remplacer_photo(ancien, nouveau))
+
+    def _remplacer_photo(self, ancien, nouveau):
+        if ancien in self.fichiers_photo:
+            self.fichiers_photo[self.fichiers_photo.index(ancien)] = nouveau
+            self._miniatures.pop(ancien, None)
+            self._infos_cache.pop(ancien, None)
+            self._sync_photos()
+            self._maj_infos_visu()
+
+    def _retirer_photo(self, chemin):
+        if chemin in self.fichiers_photo:
+            self.fichiers_photo.remove(chemin)
+            self._miniatures.pop(chemin, None)
+            self.index_apercu = min(self.index_apercu, max(len(self.fichiers_photo) - 1, 0))
+            if not self.fichiers_photo:
+                self.lbl_photos.text = "Aucune photo importée."
+            self._sync_photos()
+            self._maj_infos_visu()
 
     def _supprimer_photo_courante(self, *_):
         if not self.fichiers_photo:
@@ -1131,6 +1193,7 @@ class KoraStudioApp(App):
         self.lbl_photos.text = (f"{len(self.fichiers_photo)} photo(s) restante(s)."
                                 if self.fichiers_photo else "Aucune photo importée.")
         self._message(self.lbl_res_photo, f"Retirée de la liste : {Path(retiree).name}", T.MUTED)
+        self._sync_photos()
         self._maj_infos_visu()
 
     def _nav_apercu(self, delta):
@@ -1447,6 +1510,8 @@ class KoraStudioApp(App):
         c.add_widget(self.lbl_media)
         self.lbl_duree = Texte(text="", bold=True, font_size="13sp")
         c.add_widget(self.lbl_duree)
+        self.zone_lecteur = BoxLayout(size_hint_y=None, height=0)
+        c.add_widget(self.zone_lecteur)
         b_pick = BoutonPro(text="Choisir un fichier", variante="primaire", icone_nom="dossier")
         b_pick.bind(on_press=lambda *_: SelecteurPopup(
             "Choisir audio ou vidéo", EXT_MEDIA, False,
@@ -1525,6 +1590,7 @@ class KoraStudioApp(App):
         self.fichier_media = chemin
         self.lbl_media.text = f"Fichier : {Path(chemin).name}"
         self.lbl_duree.text = "Durée : calcul…"
+        self._maj_lecteur_media(chemin)
 
         def tache():
             d = duree_media(chemin)
@@ -1532,6 +1598,23 @@ class KoraStudioApp(App):
                 self.lbl_duree, "text", f"Durée : {fmt_temps(d)}" if d is not None else "Durée : inconnue"))
 
         threading.Thread(target=tache, daemon=True).start()
+
+    def _maj_lecteur_media(self, chemin):
+        """Lecteur directement sous le fichier importé : on écoute (audio) ou on regarde (vidéo) tout de suite."""
+        z = self.zone_lecteur
+        for w in list(z.children):
+            if hasattr(w, "arreter"):
+                w.arreter()
+        z.clear_widgets()
+        if FF.type_de(chemin) == "audio":
+            lecteur = LecteurAudio(chemin)
+            z.height = lecteur.height
+            z.add_widget(lecteur)
+        else:
+            b = BoutonPro(text="Voir la vidéo", icone_nom="lecture", variante="doux")
+            b.bind(on_release=lambda *_: ouvrir_apercu(chemin))
+            z.height = dp(46)
+            z.add_widget(b)
 
     def _temps_saisis(self, label):
         if not self.fichier_media:
@@ -1652,12 +1735,9 @@ class KoraStudioApp(App):
         rang.add_widget(Tuile("Appareil photo", "camera", self._prendre_photo_scan, principal=True, height=dp(88)))
         rang.add_widget(Tuile("Galerie", "image", self._importer_scan_galerie, height=dp(88)))
         cs.add_widget(rang)
-        sv_liste = ScrollView(size_hint_y=None, height=0, do_scroll_x=False, bar_width=dp(3))
-        self.sv_scan = sv_liste
-        self.liste_scan = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(4))
-        self.liste_scan.bind(minimum_height=self.liste_scan.setter("height"))
-        sv_liste.add_widget(self.liste_scan)
-        cs.add_widget(sv_liste)
+        self.bande_scan = BandeVignettes(on_ordre=self._ordre_scan, on_ouvrir=self._menu_page_scan,
+                                         on_retirer=self._retirer_scan_chemin)
+        cs.add_widget(self.bande_scan)
         self.b_vider_scan = BoutonPro(text="Retirer toutes les pages", variante="texte", height=0)
         self.b_vider_scan.bind(on_release=lambda *_: self._vider_scan())
         cs.add_widget(self.b_vider_scan)
@@ -1918,33 +1998,54 @@ class KoraStudioApp(App):
         self._message(self.lbl_res_scan, "File d'attente vidée.", T.MUTED)
 
     def _maj_liste_scan(self):
-        if not hasattr(self, "liste_scan"):
+        if not hasattr(self, "bande_scan"):
             return
-        self.liste_scan.clear_widgets()
         n = len(self.photos_scan)
-        self.sv_scan.height = min(n, 4) * dp(48)
+        self.bande_scan.definir(self.photos_scan)
         self.b_vider_scan.height = dp(36) if n else 0
         self.b_vider_scan.opacity = 1 if n else 0
         self.b_vider_scan.disabled = not n
-        if not self.photos_scan:
-            self.lbl_scan_nb.text = "Aucune page ajoutée."
-            return
-        self.lbl_scan_nb.text = f"{len(self.photos_scan)} page(s) prête(s) à être scannée(s)."
-        for i, chemin in enumerate(self.photos_scan):
-            row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(5))
-            rot = int(self.rot_scan.get(str(chemin), 0)) % 360
-            lbl = Label(text=f"{i+1}. {Path(chemin).name}" + (f"  ({rot}°)" if rot else ""), color=T.TEXT,
-                        halign="left", valign="middle", font_size="12sp", shorten=True, shorten_from="right")
-            lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
-            row.add_widget(lbl)
-            for nom_icone, action, couleur in (
-                    ("cadrer", lambda _b, ch=chemin: self._cadrer_page(ch),
-                     T.ACCENT if str(chemin) in self.coins_scan else None),
-                    ("rotation", lambda _b, ch=chemin: self._tourner_scan(ch), None),
-                    ("monter", lambda _b, idx=i: self._monter_scan(idx), None),
-                    ("fermer", lambda _b, idx=i: self._retirer_scan(idx), T.WARN)):
-                row.add_widget(BoutonIcone(nom_icone, action, couleur, pos_hint={"center_y": 0.5}))
-            self.liste_scan.add_widget(row)
+        self.lbl_scan_nb.text = (f"{n} page(s) prête(s). Touchez une page pour la voir, la cadrer ou la tourner ; "
+                                 "maintenez puis glissez pour changer l'ordre." if n else "Aucune page ajoutée.")
+
+    def _ordre_scan(self, ordre):
+        self.photos_scan[:] = ordre
+
+    def _retirer_scan_chemin(self, chemin):
+        if chemin in self.photos_scan:
+            self._retirer_scan(self.photos_scan.index(chemin))
+
+    def _menu_page_scan(self, chemin):
+        box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(8))
+        rot = int(self.rot_scan.get(str(chemin), 0)) % 360
+        cadree = str(chemin) in self.coins_scan
+        box.add_widget(Texte(text=f"Rotation : {rot}°   •   Cadrage : {'oui' if cadree else 'non'}",
+                             color=T.MUTED, font_size="12sp"))
+        pop = Popup(title=Path(chemin).name, content=box, size_hint=(0.92, None), height=dp(330))
+
+        def action(f):
+            def go(*_):
+                pop.dismiss()
+                f()
+            return go
+        for texte, icone_nom, f, var in (
+                ("Voir en grand (zoom, rotation, recadrage)", "oeil",
+                 lambda: ouvrir_apercu(chemin, on_modifie=lambda nouveau, a=chemin: self._remplacer_scan(a, nouveau)),
+                 "primaire"),
+                ("Cadrer la page (4 coins)", "cadrer", lambda: self._cadrer_page(chemin), None),
+                ("Tourner de 90°", "rotation", lambda: self._tourner_scan(chemin), None),
+                ("Retirer cette page", "fermer", lambda: self._retirer_scan_chemin(chemin), "danger")):
+            b = BoutonPro(text=texte, icone_nom=icone_nom, variante=var, font_size="12.5sp")
+            b.bind(on_release=action(f))
+            box.add_widget(b)
+        pop.open()
+
+    def _remplacer_scan(self, ancien, nouveau):
+        if ancien in self.photos_scan:
+            self.photos_scan[self.photos_scan.index(ancien)] = nouveau
+            self.coins_scan.pop(str(ancien), None)
+            self.rot_scan.pop(str(ancien), None)
+            self._maj_liste_scan()
 
     def _options_scan(self):
         return {

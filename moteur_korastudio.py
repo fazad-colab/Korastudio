@@ -1064,9 +1064,18 @@ def _meta_ffmpeg(sig):
     return ["-metadata", f"comment={sig}", "-metadata", "encoded_by=KoraStudio / OmniMath"]
 
 
+def _env_programme():
+    """Environnement sain pour lancer FFmpeg (voir ffmpeg_android.env_propre) ; None = environnement normal."""
+    try:
+        import ffmpeg_android
+        return ffmpeg_android.env_propre()
+    except Exception:
+        return None
+
+
 def _lancer_ffmpeg(cmd, timeout=3600):
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=_env_programme())
         return r.returncode == 0, (r.stderr or "")[-300:]
     except Exception as e:
         return False, str(e)
@@ -1212,6 +1221,15 @@ def convertir_media_hors_ligne(chemin_entree, mode_media, format_cible, params=N
             return True, f"Audio {fmt.upper()} enregistré : {p_out.name}"
         except Exception as e:
             return False, f"Erreur conversion WAV : {e}"
+    raison = ""
+    try:
+        import ffmpeg_android
+        raison = ffmpeg_android.diagnostic()  # FFmpeg présent dans l'APK mais qui ne démarre pas
+    except Exception:
+        pass
+    if raison:
+        return False, ("Le FFmpeg de l'application ne démarre pas sur cet appareil (" + raison[-220:].strip() +
+                       "). Sans FFmpeg : WAV vers WAV/RAW/PCM, et vidéo vers audio M4A.")
     return False, ("Cette conversion nécessite FFmpeg, absent de cet appareil. "
                    "Sans FFmpeg : WAV vers WAV/RAW/PCM, et vidéo vers audio M4A.")
 

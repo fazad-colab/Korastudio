@@ -220,6 +220,32 @@ def partager(chemins, paquet=None):
         return False, f"Partage impossible : {e}"
 
 
+def ouvrir_externe(chemin):
+    """Ouvre un fichier dans l'application du téléphone qui sait le lire (vidéo, PDF...). Retourne (ok, message)."""
+    chemin = str(chemin)
+    if not os.path.isfile(chemin):
+        return False, "Fichier introuvable."
+    if not est_android():
+        return False, "L'ouverture par une autre application fonctionne sur le téléphone Android."
+    try:
+        from jnius import autoclass  # type: ignore
+        Intent = autoclass("android.content.Intent")
+        Uri = autoclass("android.net.Uri")
+        File = autoclass("java.io.File")
+        if _sdk() >= 29:
+            uri = _inserer_telechargements(chemin)
+        else:
+            desactiver_controle_uri_fichier()
+            uri = Uri.fromFile(File(chemin))
+        intent = Intent(Intent.ACTION_VIEW)
+        intent.setDataAndType(uri, mime_de(chemin))
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        _ouvrir_choix(_activite(), intent, "Ouvrir avec…")
+        return True, "Choisissez l'application."
+    except Exception as e:
+        return False, f"Ouverture impossible : {e}"
+
+
 def prendre_photo(rappel, dossier_tmp):
     """Ouvre l'appareil photo d'Android (Android 10+) ; rappel(chemin_jpg ou None) à la fin.
 

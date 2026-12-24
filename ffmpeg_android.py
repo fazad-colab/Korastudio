@@ -30,19 +30,62 @@ def _dossier_natif():
     return d
 
 
+def env_propre():
+    """Environnement pour lancer FFmpeg : sans les variables du chargeur de bibliothèques de Python.
+
+    Python-for-Android définit LD_LIBRARY_PATH / LD_PRELOAD pour l'application. Un programme natif lancé
+    depuis Python les hérite et peut alors charger les mauvaises bibliothèques (« CANNOT LINK EXECUTABLE »).
+    """
+    env = dict(os.environ)
+    for cle in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH"):
+        env.pop(cle, None)
+    return env
+
+
+def _sonde(chemin):
+    """Lance « ffmpeg -version » une fois. Retourne (ok, message). Résultat gardé en mémoire."""
+    cle = ("sonde", chemin)
+    if cle not in _CACHE:
+        try:
+            r = subprocess.run([chemin, "-hide_banner", "-version"], capture_output=True, text=True,
+                               timeout=20, env=env_propre())
+            sortie = ((r.stdout or "") + (r.stderr or "")).strip()
+            ok = r.returncode == 0 and "ffmpeg version" in sortie.lower()
+            _CACHE[cle] = (ok, "" if ok else sortie[:600])
+        except Exception as e:
+            _CACHE[cle] = (False, str(e)[:600])
+    return _CACHE[cle]
+
+
+def diagnostic():
+    """Raison pour laquelle le FFmpeg embarqué ne démarre pas (texte complet), ou ''."""
+    d = _dossier_natif()
+    if not d:
+        return ""
+    p = os.path.join(d, "libffmpeg.so")
+    if not os.path.isfile(p):
+        return ""
+    ok, msg = _sonde(p)
+    return "" if ok else msg
+
+
 def trouver(nom="ffmpeg"):
-    """Chemin du programme (ffmpeg embarqué, sinon celui du système), ou None."""
+    """Chemin du programme (ffmpeg embarqué qui démarre vraiment, sinon celui du système), ou None."""
     d = _dossier_natif()
     if d:
         p = os.path.join(d, f"lib{nom}.so")
         if os.path.isfile(p):
-            return p
+            if nom != "ffmpeg" or _sonde(p)[0]:  # un FFmpeg qui ne démarre pas ne doit pas être proposé
+                return p
     return shutil.which(nom)
 
 
 def embarque():
+    """Vrai si le FFmpeg de l'APK est présent ET démarre."""
     d = _dossier_natif()
-    return bool(d and os.path.isfile(os.path.join(d, "libffmpeg.so")))
+    if not (d and os.path.isfile(os.path.join(d, "libffmpeg.so"))):
+        return False
+    return _sonde(os.path.join(d, "libffmpeg.so"))[0]
 
 
 def _sortie(args, timeout=20):
@@ -50,7 +93,8 @@ def _sortie(args, timeout=20):
     if not ff:
         return ""
     try:
-        r = subprocess.run([ff, "-hide_banner"] + args, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run([ff, "-hide_banner"] + args, capture_output=True, text=True, timeout=timeout,
+                           env=env_propre())
         return (r.stdout or "") + (r.stderr or "")
     except Exception:
         return ""

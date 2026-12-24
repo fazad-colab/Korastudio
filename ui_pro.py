@@ -31,14 +31,14 @@ class T:
 
 
 _SOMBRE = dict(
-    BASE=(0.035, 0.027, 0.075, 1), CARD=(0.075, 0.063, 0.130, 0.91), BARRE=(0.055, 0.045, 0.102, 0.97),
+    BASE=(0.035, 0.027, 0.075, 1), CARD=(0.075, 0.063, 0.130, 0.68), BARRE=(0.055, 0.045, 0.102, 0.90),
     INPUT=(0.125, 0.108, 0.200, 1), BTN=(0.165, 0.143, 0.255, 1), CONTOUR=(1, 1, 1, 0.09),
     PRIMAIRE=(0.478, 0.341, 0.949, 1), ACTIVE=(0.478, 0.341, 0.949, 0.24), ACCENT=(0.718, 0.627, 1.0, 1),
     OK=(0.298, 0.812, 0.627, 1), WARN=(0.969, 0.482, 0.522, 1), TIP=(0.949, 0.757, 0.388, 1),
     TEXT=(0.957, 0.949, 0.984, 1), MUTED=(0.682, 0.659, 0.780, 1),
 )
 _CLAIR = dict(
-    BASE=(0.953, 0.945, 0.980, 1), CARD=(1, 1, 1, 0.93), BARRE=(1, 1, 1, 0.98),
+    BASE=(0.953, 0.945, 0.980, 1), CARD=(1, 1, 1, 0.82), BARRE=(1, 1, 1, 0.94),
     INPUT=(0.945, 0.933, 0.976, 1), BTN=(0.918, 0.898, 0.969, 1), CONTOUR=(0.20, 0.12, 0.40, 0.13),
     PRIMAIRE=(0.388, 0.243, 0.855, 1), ACTIVE=(0.388, 0.243, 0.855, 0.15), ACCENT=(0.325, 0.180, 0.760, 1),
     OK=(0.047, 0.522, 0.353, 1), WARN=(0.776, 0.157, 0.231, 1), TIP=(0.557, 0.353, 0.0, 1),
@@ -316,6 +316,9 @@ class BoutonIcone(ButtonBehavior, Widget):
     def _maj(self, *_):
         c = dp(19)
         self._r.size, self._r.pos = (c, c), (self.center_x - c / 2, self.center_y - c / 2)
+
+    def remplacer_icone(self, nom):
+        self._r.texture = icone(nom)
 
     def on_state(self, _w, etat):
         self._c.rgba = T.ACTIVE if etat == "down" else T.BTN

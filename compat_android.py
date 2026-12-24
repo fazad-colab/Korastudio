@@ -48,6 +48,8 @@ CLASSES_JAVA = (
     "com.google.mlkit.vision.common.InputImage",
     "com.google.mlkit.vision.text.TextRecognition",
     "com.google.mlkit.vision.text.TextRecognizer",
+    "com.google.mlkit.vision.text.TextRecognizerOptionsInterface",  # paramètre de TextRecognition.getClient()
+    "com.google.mlkit.vision.interfaces.Detector",
     "com.google.mlkit.vision.text.latin.TextRecognizerOptions",
     "com.google.mlkit.vision.text.Text",
     "com.google.mlkit.vision.text.Text$TextBlock",
@@ -60,17 +62,74 @@ CLASSES_JAVA = (
 )
 
 
+def _types_des_methodes(nom_classe):
+    """Noms des classes de l'application (Google/ML Kit) utilisées dans les méthodes de nom_classe.
+
+    pyjnius vérifie le type de chaque argument avec FindClass ; dans un thread Python, cette recherche
+    échoue pour les classes qui ne sont pas encore en mémoire (« Unable to found the class for ... »).
+    On les charge donc toutes depuis le thread principal en lisant les signatures par réflexion.
+    """
+    from jnius import autoclass  # type: ignore
+    activite = autoclass("org.kivy.android.PythonActivity").mActivity
+    cls = activite.getClassLoader().loadClass(nom_classe)
+    trouves = set()
+    for m in list(cls.getMethods()) + list(cls.getDeclaredMethods()):
+        types = [m.getReturnType()] + list(m.getParameterTypes())
+        for t in types:
+            while t is not None and t.isArray():
+                t = t.getComponentType()
+            if t is None or t.isPrimitive():
+                continue
+            n = str(t.getName())
+            if n.startswith(("com.google.mlkit.", "com.google.android.gms.")):
+                trouves.add(n)
+    return trouves
+
+
+_PRECHARGE = {}
+
+
 def precharger_classes_java():
     """À appeler UNE fois depuis le thread principal. Retourne (chargées, manquantes)."""
+    import threading
+    principal = threading.current_thread() is threading.main_thread()
+    if "resultat" in _PRECHARGE:  # déjà fait depuis le thread principal : inutile de recommencer
+        return _PRECHARGE["resultat"]
+    if not principal:  # dans un thread, le chargement ne servirait à rien (voir plus haut)
+        return 0, []
     try:
         from jnius import autoclass  # type: ignore
     except Exception:
         return 0, []
-    ok, manque = 0, []
-    for nom in CLASSES_JAVA:
+    ok, manque, vus = 0, [], set()
+
+    def charger(nom):
+        nonlocal ok
+        if nom in vus:
+            return False
+        vus.add(nom)
         try:
             autoclass(nom)
             ok += 1
+            return True
         except Exception:
             manque.append(nom)
+            return False
+
+    for nom in CLASSES_JAVA:
+        charger(nom)
+    # 2e passe : types des paramètres et retours des classes ML Kit / Google Tasks (2 niveaux, plafonné)
+    niveau = [n for n in CLASSES_JAVA if n.startswith(("com.google.mlkit.", "com.google.android.gms."))]
+    for _ in range(2):
+        suivant = []
+        for nom in niveau:
+            try:
+                nouveaux = _types_des_methodes(nom)
+            except Exception:
+                continue
+            for n in sorted(nouveaux):
+                if len(vus) < 150 and charger(n):
+                    suivant.append(n)
+        niveau = suivant
+    _PRECHARGE["resultat"] = (ok, manque)
     return ok, manque
