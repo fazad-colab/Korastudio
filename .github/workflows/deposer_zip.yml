@@ -1,0 +1,65 @@
+name: Déposer un zip
+
+# Déposez un zip du projet complet (à la racine du dépôt ou dans le dossier depot/) :
+# il est décompressé, les fichiers sont mis à jour dans GitHub, le zip est supprimé, puis l'APK est reconstruit.
+# Les fichiers de .github/ (les workflows) ne sont JAMAIS modifiés par le zip : GitHub l'interdit à un workflow.
+
+on:
+  push:
+    branches: [ principal, main, master ]
+    paths: [ '*.zip', 'depot/*.zip' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: depot-zip
+  cancel-in-progress: false
+
+jobs:
+  deposer:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Trouver le zip déposé
+        id: zip
+        run: |
+          zip=$(ls -t depot/*.zip *.zip 2>/dev/null | head -1 || true)
+          if [ -z "$zip" ]; then
+            echo "Aucun zip trouvé : rien à faire."
+            echo "trouve=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Zip : $zip"
+            echo "trouve=true" >> "$GITHUB_OUTPUT"
+            echo "chemin=$zip" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Décompresser et mettre à jour les fichiers
+        if: steps.zip.outputs.trouve == 'true'
+        run: bash scripts/deposer_zip.sh "${{ steps.zip.outputs.chemin }}"
+
+      - name: Enregistrer dans GitHub
+        id: commit
+        if: steps.zip.outputs.trouve == 'true'
+        run: |
+          git config user.name "korastudio-depot"
+          git config user.email "korastudio-depot@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Aucun fichier n'a changé."
+            echo "change=false" >> "$GITHUB_OUTPUT"
+          else
+            git commit -q -m "Mise à jour depuis ${{ steps.zip.outputs.chemin }}"
+            git pull --rebase -q origin "$GITHUB_REF_NAME" || true
+            git push origin "HEAD:$GITHUB_REF_NAME"
+            echo "change=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Lancer la construction de l'APK
+        if: steps.commit.outputs.change == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run build_apk.yml --ref "$GITHUB_REF_NAME"

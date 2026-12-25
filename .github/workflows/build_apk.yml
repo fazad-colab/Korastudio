@@ -3,6 +3,7 @@ name: Build APK Korastudio
 on:
   push:
     branches: [ principal, main, master ]
+    paths-ignore: [ '*.zip', 'depot/*.zip' ]   # le dépôt d'un zip ne lance pas de build avant sa décompression
   workflow_dispatch:
 
 jobs:
@@ -144,6 +145,14 @@ jobs:
               print(f"Logo ré-encodé : {v.format} {v.mode} {v.size}")
           EOF
 
+      - name: Numéro de version Android (toujours croissant)
+        # Sans cela, deux builds de la même version ont le MÊME numéro interne et Android refuse la mise à jour
+        # par-dessus l'ancienne (« conflit »). 100000000 + numéro d'exécution dépasse l'ancien numéro calculé (~82 millions).
+        run: |
+          sed -i '/^android.numeric_version/d' buildozer.spec
+          sed -i "/^version *=/a android.numeric_version = $((100000000 + ${{ github.run_number }}))" buildozer.spec
+          grep -n "^version\|^android.numeric_version" buildozer.spec
+
       - name: Compiler l'APK (release non signé)
         id: build
         run: |
@@ -254,6 +263,13 @@ jobs:
             --out "bin/korastudio-v${{ github.run_number }}-signed.apk" \
             app-aligned.apk
           "$BT/apksigner" verify "bin/korastudio-v${{ github.run_number }}-signed.apk"
+
+      - name: Informations de l'APK (numéro de version, signature)
+        if: env.HAS_KEYSTORE == 'true'
+        run: |
+          APK="bin/korastudio-v${{ github.run_number }}-signed.apk"
+          "$BT/aapt" dump badging "$APK" | grep -E "^package:|sdkVersion|targetSdkVersion" || true
+          "$BT/apksigner" verify --verbose --print-certs "$APK" | grep -E "Verified using|certificate SHA-256" || true
 
       - name: Publier l'APK signé
         if: env.HAS_KEYSTORE == 'true'
