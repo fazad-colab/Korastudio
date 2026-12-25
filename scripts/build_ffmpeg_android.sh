@@ -42,6 +42,25 @@ tar xzf ffmpeg.tgz && cd "FFmpeg-n${FFMPEG_VERSION}"
   || { tail -40 ffbuild/config.log; exit 1; }
 make -j"$(nproc)" >/dev/null
 "$TC/bin/llvm-strip" ffmpeg
+
+# Contrôle (informatif, ne bloque pas) : bibliothèques exigées et symboles introuvables sur Android.
+# Un symbole listé ici provoque « CANNOT LINK EXECUTABLE ... cannot locate symbol » sur le téléphone.
+echo "== Contrôle du binaire =="
+"$TC/bin/llvm-readelf" -d ffmpeg | grep -E "NEEDED|SONAME" || true
+LIBDIR="$TC/sysroot/usr/lib/aarch64-linux-android/$API"
+"$TC/bin/llvm-nm" -D --undefined-only ffmpeg | awk '$1=="U"{print $2}' | sed 's/@.*//' | sort -u > undef.txt || true
+: > dispo.txt
+for l in libc.so libm.so libdl.so liblog.so; do
+  [ -f "$LIBDIR/$l" ] && "$TC/bin/llvm-nm" -D --defined-only "$LIBDIR/$l" | awk '{print $NF}' | sed 's/@.*//' >> dispo.txt || true
+done
+sort -u dispo.txt -o dispo.txt
+MANQUE="$(comm -23 undef.txt dispo.txt || true)"
+if [ -n "$MANQUE" ]; then
+  echo "::warning::FFmpeg : symboles introuvables sur Android : $(echo "$MANQUE" | head -20 | tr '\n' ' ')"
+else
+  echo "Symboles : OK"
+fi
+
 cp ffmpeg "$OUT/libffmpeg.so"
 ls -la "$OUT/libffmpeg.so"
 file "$OUT/libffmpeg.so" || true

@@ -66,9 +66,8 @@ from ui_pro import (T, appliquer_theme, police_pour, Popup, Texte, Carte, CarteR
                     surface, icone)
 from ui_selecteur import SelecteurPopup
 import formats_fichiers as FF
-from ui_apercu import LecteurAudio, ouvrir_apercu
+from ui_apercu import LecteurAudio, MiniLecteur, ouvrir_apercu
 from ui_bibliotheque import EcranBibliotheque
-from ui_fond import texture_fond
 from ui_vignettes import BandeVignettes
 
 # Formats proposés à l'import : tout ce que l'application sait ouvrir (plus de 60 formats d'image, 120 d'audio/vidéo).
@@ -607,7 +606,7 @@ class KoraStudioApp(App):
         self._tex_fond = None
         if self.bg_path:
             try:
-                self._tex_fond = texture_fond(self.bg_path, self.params_app.get("theme_sombre", True))
+                self._tex_fond = CoreImage(self.bg_path).texture
             except Exception:
                 self._tex_fond = None
         with racine.canvas.before:
@@ -699,6 +698,8 @@ class KoraStudioApp(App):
             b.bind(on_release=lambda _b, k=cle: self._changer_onglet(k))
             self.nav_btns[cle] = b
             nav.add_widget(b)
+        self.mini_lecteur = MiniLecteur()
+        racine.add_widget(self.mini_lecteur)
         racine.add_widget(nav)
 
         self._changer_onglet(self.onglet)
@@ -723,7 +724,7 @@ class KoraStudioApp(App):
         """Recharge l'image de fond sans reconstruire l'interface."""
         self.bg_path, self.logo_path = preparer_assets()
         try:
-            self._tex_fond = texture_fond(self.bg_path, self.params_app.get("theme_sombre", True)) if self.bg_path else None
+            self._tex_fond = CoreImage(self.bg_path).texture if self.bg_path else None
         except Exception:
             self._tex_fond = None
         self._rect_art.texture = self._tex_fond

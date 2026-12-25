@@ -6,27 +6,54 @@ import time
 from io import BytesIO
 from pathlib import Path
 
+from kivy.animation import Animation
 from kivy.clock import Clock
-from kivy.core.image import Image as CoreImage
 from kivy.graphics import Color, RoundedRectangle
 from kivy.metrics import dp
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
+from kivy.uix.gridlayout import GridLayout
 from kivy.uix.widget import Widget
 
 import corbeille
 import formats_fichiers as FF
 import outils_fichiers as O
+from ui_vignettes import FABRIQUE, memoriser, texture_depuis, _CACHE
 from ui_pro import (T, BoutonIcone, BoutonPro, Carte, Icone, Popup, Texte, champ, liste, surface)
 
 RACINE = "/storage/emulated/0"
-PAR_PAGE = 80
+PAR_PAGE = 36
 IGNORER = {"android", "data", "obb", ".thumbnails", "cache", "node_modules", "lost+found"}
 _ICONES = {"audio": "musique", "video": "video", "document": "note", "image": "image"}
 CATEGORIES = (("audio", "Audio"), ("image", "Photos"), ("video", "Vidéos"), ("document", "Docs"),
               ("corbeille", "Corbeille"))
+
+
+def acces_total_accorde():
+    """Android 11+ : sans l'accès à tous les fichiers, les documents des autres applications restent invisibles."""
+    try:
+        from jnius import autoclass  # type: ignore
+        if int(autoclass("android.os.Build$VERSION").SDK_INT) < 30:
+            return True
+        return bool(autoclass("android.os.Environment").isExternalStorageManager())
+    except Exception:
+        return True
+
+
+def demander_acces_total():
+    try:
+        from jnius import autoclass  # type: ignore
+        act = autoclass("org.kivy.android.PythonActivity").mActivity
+        Intent, Uri = autoclass("android.content.Intent"), autoclass("android.net.Uri")
+        reglages = autoclass("android.provider.Settings")
+        intent = Intent(reglages.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
+        intent.setData(Uri.parse("package:" + str(act.getPackageName())))
+        act.startActivity(intent)
+        return True
+    except Exception:
+        return False
 
 
 def scanner(racine, progres=None, annuler=lambda: False):
@@ -60,9 +87,41 @@ def scanner(racine, progres=None, annuler=lambda: False):
     return index
 
 
+class _TuileMedia(ButtonBehavior, Widget):
+    """Vignette carrée d'une photo ou d'une vidéo ; le bouton ⋯ ouvre le menu d'actions."""
+
+    def __init__(self, chemin, type_, on_menu, **kw):
+        super().__init__(size_hint=(None, None), opacity=0, **kw)
+        self.chemin, self.type_ = chemin, type_
+        surface(self, T.CARD, rayon=14)
+        self.icone = Icone(_ICONES[type_], T.ACCENT, 30)
+        self.add_widget(self.icone)
+        self._img = None
+        self.menu = BoutonIcone("reglages", lambda *_: on_menu(chemin), (1, 1, 1, 1), size=(dp(32), dp(32)))
+        self.add_widget(self.menu)
+        self.bind(pos=self._m, size=self._m)
+        Animation(opacity=1, d=0.22).start(self)
+
+    def _m(self, *_):
+        self.icone.pos, self.icone.size = self.pos, self.size
+        self.menu.pos = (self.right - dp(36), self.y + dp(4))
+        if self._img is not None:
+            self._img.pos, self._img.size = self.pos, self.size
+
+    def mettre_texture(self, tex):
+        if tex is None:
+            return
+        with self.canvas:
+            Color(1, 1, 1, 1)
+            self._img = RoundedRectangle(texture=tex, pos=self.pos, size=self.size, radius=[dp(14)])
+        self.icone.opacity = 0
+        self._m()
+
+
 class _Ligne(ButtonBehavior, BoxLayout):
     def __init__(self, chemin, taille, date, type_, on_menu, on_ouvrir, **kw):
-        super().__init__(size_hint_y=None, height=dp(66), padding=[dp(8), dp(7)], spacing=dp(10), **kw)
+        super().__init__(size_hint_y=None, height=dp(66), padding=[dp(8), dp(7)], spacing=dp(10), opacity=0, **kw)
+        Animation(opacity=1, d=0.2).start(self)
         self.chemin = chemin
         surface(self, T.CARD, rayon=16)
         self.vignette = BoxLayout(size_hint=(None, None), size=(dp(50), dp(50)))
@@ -85,6 +144,8 @@ class _Ligne(ButtonBehavior, BoxLayout):
         self.bind(on_release=lambda *_: on_ouvrir(chemin))
 
     def montrer_image(self, texture):
+        if texture is None:
+            return
         self.vignette.clear_widgets()
         with self.vignette.canvas:
             Color(1, 1, 1, 1)
@@ -99,6 +160,8 @@ class EcranBibliotheque(BoxLayout):
         self.categorie = "audio"
         self.index, self._scan_en_cours, self._scan_date = {}, False, 0
         self.tri, self.filtre, self._generation = "recent", "", 0
+        self._jeton = {"annule": False}
+        self._depart = None
 
         puces = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
         self.puces = {}
@@ -130,6 +193,23 @@ class EcranBibliotheque(BoxLayout):
         self.add_widget(self.defil)
         self._maj_puces()
 
+    # ------------------------------------------------------------ glissement entre catégories
+    def on_touch_down(self, touch):
+        if self.collide_point(*touch.pos):
+            self._depart = (touch.x, touch.y)
+        return super().on_touch_down(touch)
+
+    def on_touch_up(self, touch):
+        depart, self._depart = self._depart, None
+        if depart and self.defil.collide_point(*depart):
+            dx, dy = touch.x - depart[0], touch.y - depart[1]
+            if abs(dx) > dp(90) and abs(dy) < abs(dx) * 0.45:
+                cles = [c for c, _ in CATEGORIES]
+                i = cles.index(self.categorie) + (-1 if dx > 0 else 1)
+                if 0 <= i < len(cles):
+                    self.choisir(cles[i])
+        return super().on_touch_up(touch)
+
     # ------------------------------------------------------------ cycle de vie
     def a_l_ouverture(self):
         if self.categorie == "corbeille":
@@ -140,6 +220,8 @@ class EcranBibliotheque(BoxLayout):
             self._afficher()
 
     def choisir(self, cat):
+        if cat == self.categorie and self.contenu.children:
+            return
         self.categorie = cat
         self._maj_puces()
         self.recherche.text = ""
@@ -184,11 +266,21 @@ class EcranBibliotheque(BoxLayout):
 
     def _afficher(self, *_):
         self._generation += 1
+        self._jeton["annule"] = True          # on n'envoie plus de travail pour l'ancienne liste
+        self._jeton = {"annule": False}
         self.contenu.clear_widgets()
         self.defil.scroll_y = 1
         if self.categorie == "corbeille":
             self._afficher_corbeille()
             return
+        if not acces_total_accorde():
+            carte = Carte(padding=dp(12), spacing=dp(8))
+            carte.add_widget(Texte(text="Pour voir tous vos documents, audios et vidéos, autorisez l'accès à tous les "
+                                        "fichiers, puis revenez et touchez ↻.", color=T.MUTED, font_size="12sp"))
+            ba = BoutonPro(text="Autoriser l'accès aux fichiers", variante="primaire")
+            ba.bind(on_release=lambda *_: demander_acces_total())
+            carte.add_widget(ba)
+            self.contenu.add_widget(carte)
         elements = [x for x in self.index.get(self.categorie, []) if not self.filtre or self.filtre in os.path.basename(x[0]).lower()]
         cle = {"recent": lambda x: -x[2], "nom": lambda x: os.path.basename(x[0]).lower(), "taille": lambda x: -x[1]}
         elements.sort(key=cle[self.tri])
@@ -203,39 +295,49 @@ class EcranBibliotheque(BoxLayout):
         self._page(0)
 
     def _page(self, debut):
-        images = []
-        for chemin, taille, date in self._elements[debut:debut + PAR_PAGE]:
-            ligne = _Ligne(chemin, taille, date, self.categorie, self._menu, self._ouvrir)
-            self.contenu.add_widget(ligne)
-            if self.categorie in ("image", "video"):
-                images.append((chemin, ligne))
+        morceau = self._elements[debut:debut + PAR_PAGE]
+        grille = self.categorie in ("image", "video")
+        if grille:
+            g = GridLayout(cols=3, spacing=dp(8), size_hint_y=None, row_force_default=True)
+            largeur = max(self.width - dp(24), dp(240))
+            cote = (largeur - dp(16)) / 3
+            g.row_default_height = cote
+            for chemin, taille, date in morceau:
+                t = _TuileMedia(chemin, self.categorie, self._menu, size=(cote, cote))
+                t.bind(on_release=lambda w, c=chemin: self._ouvrir(c))
+                g.add_widget(t)
+                self._vignette_pour(t)
+            lignes = -(-len(morceau) // 3)
+            g.height = lignes * cote + max(0, lignes - 1) * dp(8)
+            self.contenu.add_widget(g)
+        else:
+            for chemin, taille, date in morceau:
+                self.contenu.add_widget(_Ligne(chemin, taille, date, self.categorie, self._menu, self._ouvrir))
         suite = debut + PAR_PAGE
         if suite < len(self._elements):
-            b = BoutonPro(text=f"Afficher plus ({len(self._elements) - suite})", variante="texte")
+            btn = BoutonPro(text=f"Afficher plus ({len(self._elements) - suite})", variante="texte")
 
             def plus(bouton):
                 self.contenu.remove_widget(bouton)
                 self._page(suite)
-            b.bind(on_release=plus)
-            self.contenu.add_widget(b)
-        if images:
-            threading.Thread(target=self._vignettes, args=(images, self._generation), daemon=True).start()
+            btn.bind(on_release=plus)
+            self.contenu.add_widget(btn)
 
-    def _vignettes(self, paires, generation):
-        from ui_vignettes import _image_vignette
-        for chemin, ligne in paires:
-            if generation != self._generation:
-                return
-            im = _image_vignette(chemin)
-            if im is None:
-                continue
-            t = BytesIO()
-            im.save(t, "JPEG", quality=80)
-            Clock.schedule_once(lambda _dt, l=ligne, d=t.getvalue(), g=generation: self._poser(l, d, g))
+    def _vignette_pour(self, tuile):
+        try:
+            cle = (tuile.chemin, os.path.getmtime(tuile.chemin))
+        except OSError:
+            return
+        if cle in _CACHE:
+            tuile.mettre_texture(_CACHE[cle])
+            return
 
-    def _poser(self, ligne, donnees, generation):
-        if generation == self._generation:
-            ligne.montrer_image(CoreImage(BytesIO(donnees), ext="jpg").texture)
+        def recu(donnees, t=tuile, k=cle):
+            tex = texture_depuis(donnees)
+            memoriser(k, tex)
+            if t.parent is not None:
+                t.mettre_texture(tex)
+        FABRIQUE.demander(tuile.chemin, recu, self._jeton)
 
     def _ouvrir(self, chemin):
         from ui_apercu import ouvrir_apercu

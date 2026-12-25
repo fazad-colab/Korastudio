@@ -5,7 +5,9 @@
 • appui long puis glisser : déplace la vignette à une autre position (l'ordre est celui du PDF final).
 """
 import os
+import queue
 import threading
+from collections import OrderedDict
 from io import BytesIO
 from pathlib import Path
 
@@ -24,7 +26,8 @@ from ui_pro import Icone, T, surface
 
 ECART = dp(8)
 APPUI_LONG = 0.38
-_CACHE = {}          # (chemin, mtime) -> texture (ou None si illisible)
+_CACHE = OrderedDict()   # (chemin, mtime) -> texture (ou None si illisible) ; 160 entrées au plus (mémoire)
+_MAX_CACHE = 160
 _ICONES = {"audio": "musique", "video": "video", "document": "note", "image": "image"}
 
 
@@ -76,6 +79,59 @@ class _Rond(Widget):
     def _maj(self, *_):
         self._r.pos, self._r.size = self.pos, self.size
         self.contenu.pos, self.contenu.size = self.pos, self.size
+
+
+def memoriser(cle, tex):
+    _CACHE[cle] = tex
+    _CACHE.move_to_end(cle)
+    while len(_CACHE) > _MAX_CACHE:
+        _CACHE.popitem(last=False)
+
+
+class _Fabrique:
+    """UN seul fil prépare toutes les vignettes (au lieu d'un fil par vignette) : moins de mémoire, défilement fluide."""
+
+    def __init__(self):
+        self.file, self.fil = queue.Queue(), None
+        self.verrou = threading.Lock()
+
+    def demander(self, chemin, rappel, jeton=None):
+        self.file.put((chemin, rappel, jeton))
+        with self.verrou:
+            if self.fil is None or not self.fil.is_alive():
+                self.fil = threading.Thread(target=self._boucle, daemon=True)
+                self.fil.start()
+
+    def _boucle(self):
+        while True:
+            try:
+                chemin, rappel, jeton = self.file.get(timeout=15)
+            except queue.Empty:
+                return
+            if jeton is not None and jeton.get("annule"):
+                continue
+            donnees = None
+            try:
+                im = _image_vignette(chemin)
+                if im is not None:
+                    tampon = BytesIO()
+                    im.save(tampon, "JPEG", quality=82)
+                    donnees = tampon.getvalue()
+            except Exception:
+                donnees = None
+            if jeton is not None and jeton.get("annule"):
+                continue
+            Clock.schedule_once(lambda _dt, r=rappel, d=donnees: r(d))
+
+
+FABRIQUE = _Fabrique()
+
+
+def texture_depuis(donnees):
+    try:
+        return CoreImage(BytesIO(donnees), ext="jpg").texture if donnees else None
+    except Exception:
+        return None
 
 
 class _Tuile(Widget):
@@ -172,27 +228,14 @@ class BandeVignettes(Widget):
         except OSError:
             return
         if cle in _CACHE:
+            _CACHE.move_to_end(cle)
             tuile.mettre_texture(_CACHE[cle])
             return
-
-        def tache():
-            im = _image_vignette(tuile.chemin)
-            donnees = None
-            if im is not None:
-                tampon = BytesIO()
-                im.save(tampon, "JPEG", quality=85)
-                donnees = tampon.getvalue()
-            Clock.schedule_once(lambda *_: self._poser(tuile, cle, donnees))
-        threading.Thread(target=tache, daemon=True).start()
+        FABRIQUE.demander(tuile.chemin, lambda d: self._poser(tuile, cle, d))
 
     def _poser(self, tuile, cle, donnees):
-        tex = None
-        if donnees:
-            try:
-                tex = CoreImage(BytesIO(donnees), ext="jpg").texture
-            except Exception:
-                tex = None
-        _CACHE[cle] = tex
+        tex = texture_depuis(donnees)
+        memoriser(cle, tex)
         if tuile.parent is self:
             tuile.mettre_texture(tex)
 

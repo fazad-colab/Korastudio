@@ -6,11 +6,8 @@
 • même appel qu'avant : SelecteurPopup(titre, extensions, multi, callback, dossier_depart).
 """
 import os
-import threading
-from io import BytesIO
 
 from kivy.clock import Clock
-from kivy.core.image import Image as CoreImage
 from kivy.graphics import Color, Line, RoundedRectangle
 from kivy.metrics import dp
 from kivy.uix.behaviors import ButtonBehavior
@@ -22,6 +19,7 @@ from kivy.uix.scrollview import ScrollView
 from kivy.uix.widget import Widget
 
 import formats_fichiers as FF
+from ui_vignettes import FABRIQUE, texture_depuis
 from ui_pro import T, BoutonIcone, BoutonPro, Icone, Texte, champ, surface
 
 RACINE = "/storage/emulated/0"
@@ -143,6 +141,7 @@ class SelecteurPopup(ModalView):
         self.callback, self.multi = callback, multi
         self.exts = tuple(e.replace("*", "").lower() for e in extensions)
         self.selection, self._tuiles, self._generation, self._elements = [], {}, 0, []
+        self._jeton = {"annule": False}
         self._dossiers, self._fichiers, self._erreur, self._grille = [], [], None, None
         self.tri, self.filtre = "recent", ""
         racine_ok = os.path.isdir(RACINE)
@@ -260,6 +259,8 @@ class SelecteurPopup(ModalView):
 
     def _afficher(self, *_):
         self._generation += 1
+        self._jeton["annule"] = True            # les vignettes de l'ancien dossier ne sont plus demandées
+        self._jeton = {"annule": False}
         self.contenu.clear_widgets()
         self._tuiles, self._grille = {}, None
         self.defil.scroll_y = 1
@@ -303,8 +304,8 @@ class SelecteurPopup(ModalView):
                 self._ajouter_page(suite)
             b.bind(on_release=plus)
             self.contenu.add_widget(b)
-        if medias:
-            threading.Thread(target=self._vignettes, args=(medias, self._generation), daemon=True).start()
+        for chemin in medias:
+            FABRIQUE.demander(chemin, lambda d, c=chemin, j=self._jeton: self._poser(c, d, j), self._jeton)
 
     def _cote_tuiles(self, *_):
         g = self._grille
@@ -322,21 +323,11 @@ class SelecteurPopup(ModalView):
         lignes = -(-n // cols)
         g.height = lignes * haut + max(0, lignes - 1) * dp(8)
 
-    def _vignettes(self, chemins, generation):
-        from ui_vignettes import _image_vignette
-        for chemin in chemins:
-            if generation != self._generation:
-                return
-            im = _image_vignette(chemin)
-            if im is None:
-                continue
-            tampon = BytesIO()
-            im.save(tampon, format="JPEG", quality=82)
-            Clock.schedule_once(lambda _dt, c=chemin, d=tampon.getvalue(): self._poser(c, d, generation))
-
-    def _poser(self, chemin, donnees, generation):
-        if generation == self._generation and chemin in self._tuiles:
-            self._tuiles[chemin].mettre_texture(CoreImage(BytesIO(donnees), ext="jpg").texture)
+    def _poser(self, chemin, donnees, jeton):
+        if not jeton.get("annule") and chemin in self._tuiles:
+            tex = texture_depuis(donnees)
+            if tex is not None:
+                self._tuiles[chemin].mettre_texture(tex)
 
     # ------------------------------------------------------------ aperçu avant import
     def _apercu(self, chemin):

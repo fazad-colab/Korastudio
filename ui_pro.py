@@ -31,14 +31,14 @@ class T:
 
 
 _SOMBRE = dict(
-    BASE=(0.035, 0.027, 0.075, 1), CARD=(0.075, 0.063, 0.130, 0.68), BARRE=(0.055, 0.045, 0.102, 0.90),
+    BASE=(0.035, 0.027, 0.075, 1), CARD=(0.075, 0.063, 0.130, 0.80), BARRE=(0.055, 0.045, 0.102, 0.93),
     INPUT=(0.125, 0.108, 0.200, 1), BTN=(0.165, 0.143, 0.255, 1), CONTOUR=(1, 1, 1, 0.09),
     PRIMAIRE=(0.478, 0.341, 0.949, 1), ACTIVE=(0.478, 0.341, 0.949, 0.24), ACCENT=(0.718, 0.627, 1.0, 1),
     OK=(0.298, 0.812, 0.627, 1), WARN=(0.969, 0.482, 0.522, 1), TIP=(0.949, 0.757, 0.388, 1),
     TEXT=(0.957, 0.949, 0.984, 1), MUTED=(0.682, 0.659, 0.780, 1),
 )
 _CLAIR = dict(
-    BASE=(0.953, 0.945, 0.980, 1), CARD=(1, 1, 1, 0.82), BARRE=(1, 1, 1, 0.94),
+    BASE=(0.953, 0.945, 0.980, 1), CARD=(1, 1, 1, 0.88), BARRE=(1, 1, 1, 0.96),
     INPUT=(0.945, 0.933, 0.976, 1), BTN=(0.918, 0.898, 0.969, 1), CONTOUR=(0.20, 0.12, 0.40, 0.13),
     PRIMAIRE=(0.388, 0.243, 0.855, 1), ACTIVE=(0.388, 0.243, 0.855, 0.15), ACCENT=(0.325, 0.180, 0.760, 1),
     OK=(0.047, 0.522, 0.353, 1), WARN=(0.776, 0.157, 0.231, 1), TIP=(0.557, 0.353, 0.0, 1),
@@ -201,7 +201,7 @@ class BoutonPro(Button):
                 self._c_ic = Color(1, 1, 1, 1)
                 self._r_ic = Rectangle(texture=icone(icone_nom), size=(0, 0))
             if self.text:
-                self.padding = [dp(26), 0, 0, 0]
+                self.padding = [dp(26), 0, 0, 0]  # = icône (19) + écart (7)
             self.bind(pos=self._placer, size=self._placer, texture_size=self._placer)
         self.bind(state=lambda *_: self._peindre())
         self._peindre()
@@ -240,7 +240,10 @@ class BoutonPro(Button):
 
     def _placer(self, *_):
         c = dp(19)
-        x = self.center_x - (self.texture_size[0] / 2 if self.text else c / 2)
+        if self.text:      # icône + écart + texte forment un groupe centré (le texte est décalé par le padding)
+            x = self.center_x - (c + dp(7) + self.texture_size[0]) / 2
+        else:
+            x = self.center_x - c / 2
         self._r_ic.size, self._r_ic.pos = (c, c), (x, self.center_y - c / 2)
 
 

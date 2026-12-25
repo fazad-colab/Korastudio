@@ -3,6 +3,7 @@
 Point d'entrée : ouvrir_apercu(chemin, on_modifie=None). Rien n'est modifié sans « Enregistrer » ; l'original
 n'est jamais écrasé (une copie « _modifie » est créée).
 """
+import gc
 import os
 import threading
 from io import BytesIO
@@ -11,6 +12,7 @@ from pathlib import Path
 from PIL import Image
 from kivy.clock import Clock
 from kivy.core.image import Image as CoreImage
+from kivy.core.window import Window
 from kivy.graphics import Color, Line, Rectangle
 from kivy.graphics.transformation import Matrix
 from kivy.metrics import dp
@@ -205,7 +207,8 @@ class ApercuImage(_Plein):
         self.zone.add_widget(self.cadre)
         self.scatter = Scatter(do_rotation=False, scale_min=0.4, scale_max=12, auto_bring_to_front=False,
                                size_hint=(None, None))
-        self.image = KImage(allow_stretch=True, keep_ratio=True, size_hint=(1, 1))
+        self.image = KImage(size_hint=(None, None), allow_stretch=True, keep_ratio=True)
+        self.image.fit_mode = "contain"          # Kivy >= 2.2 ; les anciennes versions utilisent allow_stretch
         self.scatter.add_widget(self.image)
         self.cadre.add_widget(self.scatter)
         self.rognage = _Rognage(size_hint=(1, 1))
@@ -221,15 +224,15 @@ class ApercuImage(_Plein):
     def _construire_barre(self):
         self.barre.clear_widgets()
         if self._mode_rognage:
-            self.bouton("Annuler", self._fin_rognage, "fermer")
-            self.bouton("Appliquer", lambda: self._fin_rognage(True), "coche", "primaire")
+            self.bouton("Annuler", self._fin_rognage)
+            self.bouton("Appliquer", lambda: self._fin_rognage(True), variante="primaire")
             return
         self.bouton("−", lambda: self._zoom(1 / 1.4))
         self.bouton("+", lambda: self._zoom(1.4))
-        self.bouton("Tourner", self._tourner, "rotation")
-        self.bouton("Rogner", self._debut_rognage, "rogner")
+        self.bouton("Tourner", self._tourner)
+        self.bouton("Rogner", self._debut_rognage)
         if self.modifie:
-            self.bouton("Enregistrer", self._enregistrer, "coche", "primaire")
+            self.bouton("Enregistrer", self._enregistrer, variante="primaire")
 
     # ---- chargement
     def _charger(self):
@@ -245,9 +248,12 @@ class ApercuImage(_Plein):
             im, _etat = M.charger_ou_reparer_image(self.chemin, True)
             if im.mode not in ("RGB", "RGBA"):
                 im = im.convert("RGBA" if "transparency" in im.info else "RGB")
+            if max(im.size) > 4096:              # évite de saturer la mémoire avec les très grandes photos
+                im.thumbnail((4096, 4096))
             Clock.schedule_once(lambda *_: self._poser(im))
         except Exception as e:
-            Clock.schedule_once(lambda *_: setattr(self.info, "text", f"Aperçu impossible : {e}"))
+            message = f"Aperçu impossible : {e}"
+            Clock.schedule_once(lambda *_: setattr(self.info, "text", message))
 
     def _poser(self, im):
         self.complet = im
@@ -304,8 +310,11 @@ class ApercuImage(_Plein):
             self.scatter.pos = (self.cadre.x + (w - iw * s) / 2, self.cadre.y + (h - ih * s) / 2)
         else:
             self.scatter.scale = 1
+            self.scatter.rotation = 0
             self.scatter.size = (w, h)
             self.scatter.pos = self.cadre.pos
+            self.image.size = (w, h)             # un Scatter ne redimensionne pas ses enfants tout seul
+            self.image.pos = (0, 0)
         if self._mode_rognage:
             self.rognage.regler(self._zone_image())
 
@@ -367,6 +376,12 @@ class ApercuImage(_Plein):
         self._rafraichir()
         self._construire_barre()
 
+    def fermer(self):
+        self.complet = self.affiche = None
+        self.image.texture = None
+        super().fermer()
+        gc.collect()
+
     def _enregistrer(self):
         try:
             sortie = _enregistrer_copie(self.complet, self.chemin)
@@ -393,6 +408,11 @@ class MoteurSon:
             self.mp = MP()
             self.mp.setDataSource(self.chemin)
             self.mp.prepare()
+            try:                                  # garde le processeur éveillé écran éteint (permission WAKE_LOCK)
+                from jnius import autoclass as _ac  # type: ignore
+                self.mp.setWakeMode(_ac("org.kivy.android.PythonActivity").mActivity, 1)
+            except Exception:
+                pass
         except Exception:
             self.mp = None
             try:
@@ -472,6 +492,41 @@ class MoteurSon:
         self.en_lecture = False
 
 
+# --- un seul morceau à la fois, géré globalement : il continue quand on ferme l'aperçu ou qu'on change d'écran
+_ACTIF = {"moteur": None, "chemin": None, "ecouteurs": []}
+
+
+def moteur_pour(chemin):
+    a, chemin = _ACTIF, str(chemin)
+    if a["moteur"] is not None and a["chemin"] == chemin and not a["moteur"].erreur:
+        return a["moteur"]
+    arreter_audio(notifier=False)
+    a["moteur"], a["chemin"] = MoteurSon(chemin), chemin
+    _prevenir()
+    return a["moteur"]
+
+
+def arreter_audio(notifier=True):
+    a = _ACTIF
+    if a["moteur"] is not None:
+        a["moteur"].liberer()
+    a["moteur"], a["chemin"] = None, None
+    if notifier:
+        _prevenir()
+
+
+def audio_actif():
+    return _ACTIF["moteur"], _ACTIF["chemin"]
+
+
+def _prevenir():
+    for f in list(_ACTIF["ecouteurs"]):
+        try:
+            f()
+        except Exception:
+            pass
+
+
 def _mmss(sec):
     sec = int(max(0, sec))
     return f"{sec // 60}:{sec % 60:02d}"
@@ -486,7 +541,7 @@ class LecteurAudio(BoxLayout):
         kw.setdefault("height", dp(56))
         kw.setdefault("spacing", dp(8))
         super().__init__(**kw)
-        self.moteur = MoteurSon(chemin)
+        self.moteur = moteur_pour(chemin)
         self._glisse = False
         self.bouton = BoutonIcone("lecture", lambda *_: self.basculer(), T.ACCENT, size_hint=(None, None),
                                   size=(dp(48), dp(48)), pos_hint={"center_y": 0.5})
@@ -536,11 +591,61 @@ class LecteurAudio(BoxLayout):
             self.bouton.remplacer_icone(nouvelle)
 
     def arreter(self):
+        """Détache l'affichage ; la musique, elle, continue (le bouton ✕ du mini-lecteur l'arrête)."""
         try:
             self._horloge.cancel()
         except Exception:
             pass
-        self.moteur.liberer()
+
+
+class MiniLecteur(BoxLayout):
+    """Bandeau au-dessus du menu : visible tant qu'un morceau est chargé, sur tous les onglets."""
+
+    def __init__(self, **kw):
+        super().__init__(orientation="horizontal", size_hint_y=None, height=0, padding=[dp(10), dp(4)],
+                         spacing=dp(8), opacity=0, **kw)
+        surface(self, T.CARD[:3] + (0.95,), rayon=16)
+        self.bouton = BoutonIcone("lecture", lambda *_: self._basculer(), T.ACCENT, size_hint=(None, None),
+                                  size=(dp(40), dp(40)), pos_hint={"center_y": 0.5})
+        self.titre = Label(text="", font_size="12.5sp", color=T.TEXT, halign="left", valign="middle", shorten=True,
+                           shorten_from="center")
+        self.titre.bind(size=lambda w, s: setattr(w, "text_size", s))
+        self.add_widget(self.bouton)
+        self.add_widget(self.titre)
+        self.add_widget(BoutonIcone("fermer", lambda *_: arreter_audio(), T.MUTED, size_hint=(None, None),
+                                    size=(dp(40), dp(40)), pos_hint={"center_y": 0.5}))
+        self._ic = None
+        _ACTIF["ecouteurs"].append(self._maj)
+        Clock.schedule_interval(self._maj, 0.5)
+
+    def _basculer(self):
+        m, _c = audio_actif()
+        if m is not None and not m.erreur:
+            m.pause() if m.en_lecture else m.lire()
+            self._maj()
+
+    def on_touch_down(self, touch):
+        if self.collide_point(*touch.pos) and self.titre.collide_point(*touch.pos) and self.height > 0:
+            m, c = audio_actif()
+            if c:
+                ouvrir_apercu(c)
+            return True
+        return super().on_touch_down(touch)
+
+    def _maj(self, *_):
+        m, c = audio_actif()
+        visible = m is not None
+        self.height, self.opacity = (dp(52), 1) if visible else (0, 0)
+        self.disabled = not visible
+        if visible:
+            self.titre.text = Path(c).name
+            ic = "pause" if m.en_lecture else "lecture"
+            if ic != self._ic:
+                self._ic = ic
+                self.bouton.remplacer_icone(ic)
+            if m.fini():
+                m.en_lecture = False
+                m.aller_a(0)
 
 
 class ApercuAudio(_Plein):
@@ -548,9 +653,11 @@ class ApercuAudio(_Plein):
         super().__init__(Path(chemin).name, **kw)
         centre = BoxLayout(orientation="vertical", padding=dp(24), spacing=dp(18))
         centre.add_widget(Widget())
-        centre.add_widget(Icone("musique", T.ACCENT, 84, size_hint_y=None, height=dp(110)))
+        centre.add_widget(Icone("musique", T.ACCENT, 84, size_hint_y=None, height=dp(110), size_hint_x=1))
         self.lecteur = LecteurAudio(chemin)
         centre.add_widget(self.lecteur)
+        centre.add_widget(Texte(text="La musique continue si vous fermez cette fenêtre.", color=T.MUTED,
+                                font_size="11sp", halign="center", size_hint_y=None, height=dp(20)))
         centre.add_widget(Widget())
         self.zone.add_widget(centre)
         self.info.text = f"{FF.extension(chemin).upper()}  •  {FF.taille_lisible(os.path.getsize(chemin))}"
@@ -561,37 +668,91 @@ class ApercuAudio(_Plein):
 
 
 # ============================================================================ vidéo
+class _VideoNative:
+    """VideoView d'Android posée par-dessus la fenêtre, entre la barre du haut et le bas de l'écran."""
+
+    def __init__(self, chemin, marge_haut, marge_bas):
+        from android.runnable import run_on_ui_thread  # type: ignore
+        self.vue = None
+        self._chemin, self._haut, self._bas = str(chemin), int(marge_haut), int(marge_bas)
+        self.erreur = None
+        run_on_ui_thread(self._creer)()
+
+    def _creer(self):
+        try:
+            from jnius import autoclass  # type: ignore
+            act = autoclass("org.kivy.android.PythonActivity").mActivity
+            VideoView = autoclass("android.widget.VideoView")
+            Controleur = autoclass("android.widget.MediaController")
+            Params = autoclass("android.widget.FrameLayout$LayoutParams")
+            vue = VideoView(act)
+            vue.setVideoPath(self._chemin)
+            ctrl = Controleur(act)
+            ctrl.setAnchorView(vue)
+            vue.setMediaController(ctrl)
+            lp = Params(-1, -1)
+            lp.setMargins(0, self._haut, 0, self._bas)
+            act.addContentView(vue, lp)
+            vue.requestFocus()
+            vue.start()
+            self.vue = vue
+        except Exception as e:
+            self.erreur = e
+
+    def fermer(self):
+        try:
+            from android.runnable import run_on_ui_thread  # type: ignore
+
+            def retirer():
+                try:
+                    v = self.vue
+                    if v is not None:
+                        v.stopPlayback()
+                        parent = v.getParent()
+                        if parent is not None:
+                            parent.removeView(v)
+                except Exception:
+                    pass
+                self.vue = None
+            run_on_ui_thread(retirer)()
+        except Exception:
+            pass
+
+
 class ApercuVideo(_Plein):
     def __init__(self, chemin, **kw):
         super().__init__(Path(chemin).name, **kw)
         self.chemin = str(chemin)
-        self.video = None
+        self.natif = None
+        self.barre.size_hint_y, self.barre.height = None, 0
+        self.info.text = f"{FF.extension(chemin).upper()}  •  {FF.taille_lisible(os.path.getsize(chemin))}"
+        Clock.schedule_once(self._demarrer, 0.15)    # attend que la fenêtre soit dessinée pour mesurer les marges
+
+    def _demarrer(self, *_):
         try:
-            from kivy.core.video import Video as FournisseurVideo
-            if FournisseurVideo is not None:        # None quand aucun lecteur vidéo n'est installé
-                from kivy.uix.video import Video
-                self.video = Video(source=self.chemin, state="play", options={"eos": "loop"})
-                self.zone.add_widget(self.video)
-                self.bouton("Lecture / Pause", self._pause, "lecture")
-                self.info.text = "Touchez Lecture / Pause."
+            haut = Window.height - self.zone.top           # barre du titre (en pixels)
+            bas = self.zone.y                              # barre d'information
+            self.natif = _VideoNative(self.chemin, max(haut, 0), max(bas, 0))
+            Clock.schedule_once(self._verifier, 0.8)
         except Exception:
-            self.video = None
-        if self.video is None:
+            self._repli()
+
+    def _verifier(self, *_):
+        if self.natif is not None and self.natif.erreur is not None:
             self._repli()
 
     def _repli(self):
-        if self.video is not None:
-            self.zone.remove_widget(self.video)
-            self.video = None
-        self.barre.clear_widgets()
+        self.natif = None
         centre = BoxLayout(orientation="vertical", padding=dp(24), spacing=dp(14))
         centre.add_widget(Widget())
         centre.add_widget(Icone("video", T.ACCENT, 84, size_hint_y=None, height=dp(110)))
-        centre.add_widget(Texte(text="La lecture vidéo se fait avec le lecteur de votre téléphone.",
-                                halign="center", color=T.MUTED))
+        centre.add_widget(Texte(text="La lecture dans l'application n'est pas disponible ici : "
+                                     "le lecteur de votre téléphone va s'en charger.", halign="center", color=T.MUTED))
         self.zone.add_widget(centre)
-        self.bouton("Lire la vidéo", self._externe, "lecture", "primaire")
-        self.info.text = f"{FF.extension(self.chemin).upper()}  •  {FF.taille_lisible(os.path.getsize(self.chemin))}"
+        b = BoutonPro(text="Lire la vidéo", variante="primaire", size_hint_y=None, height=dp(46))
+        b.bind(on_release=lambda *_: self._externe())
+        centre.add_widget(b)
+        centre.add_widget(Widget())
 
     def _externe(self):
         try:
@@ -601,14 +762,9 @@ class ApercuVideo(_Plein):
             ok, msg = False, str(e)
         self.info.text = msg
 
-    def _pause(self):
-        if self.video:
-            self.video.state = "pause" if self.video.state == "play" else "play"
-
     def fermer(self):
-        if self.video:
-            self.video.state = "stop"
-            self.video.unload()
+        if self.natif is not None:
+            self.natif.fermer()
         super().fermer()
 
 
@@ -623,19 +779,24 @@ def _rendre_pdf_android(chemin, page, largeur=1100):
     Config = autoclass("android.graphics.Bitmap$Config")
     Format = autoclass("android.graphics.Bitmap$CompressFormat")
     Flux = autoclass("java.io.ByteArrayOutputStream")
-    pfd = PFD.open(File(chemin), PFD.MODE_READ_ONLY)
+    pfd = PFD.open(File(str(chemin)), 268435456)             # MODE_READ_ONLY
     rend = PdfRenderer(pfd)
     try:
-        n = rend.getPageCount()
+        n = int(rend.getPageCount())
         p = rend.openPage(max(0, min(page, n - 1)))
         h = int(largeur * p.getHeight() / max(p.getWidth(), 1))
         bmp = Bitmap.createBitmap(largeur, h, Config.ARGB_8888)
-        bmp.eraseColor(0xFFFFFFFF)
-        p.render(bmp, None, None, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+        bmp.eraseColor(-1)                                    # blanc opaque (0xFFFFFFFF en entier signé)
+        p.render(bmp, None, None, 1)                          # RENDER_MODE_FOR_DISPLAY
         p.close()
         flux = Flux()
         bmp.compress(Format.PNG, 100, flux)
-        donnees = bytes(bytearray(flux.toByteArray()))
+        bmp.recycle()
+        brut = flux.toByteArray()
+        try:
+            donnees = bytes(bytearray(brut))
+        except Exception:                                      # octets Java signés (-128..127)
+            donnees = bytes((b & 0xFF) for b in brut)
         return Image.open(BytesIO(donnees)).convert("RGB"), n
     finally:
         rend.close()
@@ -666,16 +827,18 @@ class ApercuDocument(_Plein):
         sv.add_widget(lbl)
         self.zone.add_widget(sv)
         self.info.text = f"{FF.extension(self.chemin).upper()}  •  {FF.taille_lisible(os.path.getsize(self.chemin))}"
-        self.bouton("Ouvrir ailleurs", self._externe, "partage")
+        self.bouton("Ouvrir ailleurs", self._externe)
 
     def _mode_pdf(self):
-        self.vue = KImage(allow_stretch=True, keep_ratio=True)
-        self.scatter = Scatter(do_rotation=False, scale_min=0.5, scale_max=8, size_hint=(1, 1))
+        self.vue = KImage(allow_stretch=True, keep_ratio=True, size_hint=(None, None))
+        self.vue.fit_mode = "contain"
+        self.scatter = Scatter(do_rotation=False, scale_min=0.5, scale_max=8, size_hint=(None, None))
         self.scatter.add_widget(self.vue)
         self.zone.add_widget(self.scatter)
-        self.bouton("◀", lambda: self._aller(-1))
-        self.bouton("▶", lambda: self._aller(1))
-        self.bouton("Ouvrir ailleurs", self._externe, "partage")
+        self.zone.bind(size=self._ajuster_pdf, pos=self._ajuster_pdf)
+        self.bouton("Précédente", lambda: self._aller(-1))
+        self.bouton("Suivante", lambda: self._aller(1))
+        self.bouton("Ouvrir ailleurs", self._externe)
         self._aller(0)
 
     def _aller(self, delta):
@@ -685,22 +848,30 @@ class ApercuDocument(_Plein):
             try:
                 im, n = _rendre_pdf_android(self.chemin, self.page)
                 Clock.schedule_once(lambda *_: self._montrer(im, n))
-            except Exception:
-                Clock.schedule_once(lambda *_: self._repli("Aperçu PDF indisponible ici : ouvrez-le avec une autre application."))
+            except Exception as e:
+                raison = str(e)[:140]
+                Clock.schedule_once(lambda *_: self._repli(
+                    f"Aperçu PDF impossible ici ({raison}). Ouvrez-le avec une autre application."))
         threading.Thread(target=tache, daemon=True).start()
+
+    def _ajuster_pdf(self, *_):
+        self.scatter.scale = 1
+        self.scatter.size = self.zone.size
+        self.scatter.pos = self.zone.pos
+        self.vue.size = self.zone.size
+        self.vue.pos = (0, 0)
 
     def _montrer(self, im, n):
         self.nb = n
         self.vue.texture = _texture(im)
-        self.scatter.scale = 1
-        self.scatter.pos = self.zone.pos
+        self._ajuster_pdf()
         self.info.text = f"Page {self.page + 1} / {n}"
 
     def _repli(self, message):
         self.zone.clear_widgets()
         self.zone.add_widget(Texte(text=message, halign="center", color=T.MUTED))
         self.barre.clear_widgets()
-        self.bouton("Ouvrir avec une application", self._externe, "partage", "primaire")
+        self.bouton("Ouvrir avec une application", self._externe, variante="primaire")
         self.info.text = ""
 
     def _externe(self):

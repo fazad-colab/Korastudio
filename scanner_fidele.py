@@ -14,6 +14,7 @@ import os
 import re
 import statistics
 import tempfile
+import time
 import uuid
 from datetime import datetime
 from io import BytesIO
@@ -202,43 +203,111 @@ def _ocr_mlkit(im):
         raise
 
 
-def _ocr_mlkit_interne(im):
+def _extraire_lignes(res):
+    lignes = []
+    blocs = res.getTextBlocks()
+    for i in range(blocs.size()):
+        lg = blocs.get(i).getLines()
+        for j in range(lg.size()):
+            ligne = lg.get(j)
+            r = ligne.getBoundingBox()
+            texte = str(ligne.getText()).strip()
+            if r is not None and texte and any(c.isalnum() for c in texte):
+                lignes.append({"texte": texte, "boite": (int(r.left), int(r.top), int(r.right), int(r.bottom))})
+    return lignes
+
+
+def _ocr_mlkit_principal(chemin_jpg, fin):
+    """TOUT l'accès Java se fait ici, dans le thread principal de Python.
+
+    Dans un thread secondaire, Android ne retrouve pas les classes ML Kit de l'application
+    (« Unable to found the class for ...TextRecognizerOptionsInterface »). On lance donc la lecture
+    depuis le thread principal, puis on SURVEILLE la tâche sans l'attendre (l'écran reste fluide).
+    fin(lignes, erreur) est appelée à la fin.
+    """
     from jnius import autoclass  # type: ignore
-    TextRecognition = autoclass("com.google.mlkit.vision.text.TextRecognition")
-    Options = autoclass("com.google.mlkit.vision.text.latin.TextRecognizerOptions")
-    InputImage = autoclass("com.google.mlkit.vision.common.InputImage")
-    Tasks = autoclass("com.google.android.gms.tasks.Tasks")
-    BitmapFactory = autoclass("android.graphics.BitmapFactory")
-    tmp = dossier_temp() / f"ocr_{uuid.uuid4().hex[:10]}.jpg"
+    from kivy.clock import Clock
     bmp = reco = None
+
+    def nettoyer():
+        for obj, nom in ((bmp, "recycle"), (reco, "close")):
+            if obj is not None:
+                try:
+                    getattr(obj, nom)()
+                except Exception:
+                    pass
+
     try:
-        im.convert("RGB").save(tmp, format="JPEG", quality=92)
-        bmp = BitmapFactory.decodeFile(str(tmp))
+        TextRecognition = autoclass("com.google.mlkit.vision.text.TextRecognition")
+        Options = autoclass("com.google.mlkit.vision.text.latin.TextRecognizerOptions")
+        InputImage = autoclass("com.google.mlkit.vision.common.InputImage")
+        BitmapFactory = autoclass("android.graphics.BitmapFactory")
+        bmp = BitmapFactory.decodeFile(str(chemin_jpg))
+        if bmp is None:
+            raise RuntimeError("image illisible")
         reco = TextRecognition.getClient(Options.DEFAULT_OPTIONS)
-        # « await » est un mot réservé Python : on appelle la méthode Java par son nom
-        res = getattr(Tasks, "await")(reco.process(InputImage.fromBitmap(bmp, 0)))
-        lignes = []
-        blocs = res.getTextBlocks()
-        for i in range(blocs.size()):
-            lg = blocs.get(i).getLines()
-            for j in range(lg.size()):
-                ligne = lg.get(j)
-                r = ligne.getBoundingBox()
-                texte = str(ligne.getText()).strip()
-                if r is not None and texte and any(c.isalnum() for c in texte):
-                    lignes.append({"texte": texte, "boite": (int(r.left), int(r.top), int(r.right), int(r.bottom))})
-        return lignes
-    finally:
-        if bmp is not None:
+        tache = reco.process(InputImage.fromBitmap(bmp, 0))
+    except Exception as e:
+        nettoyer()
+        fin(None, e)
+        return
+    debut = time.time()
+
+    def surveiller(_dt):
+        try:
+            if tache.isComplete():
+                if tache.isSuccessful():
+                    lignes = _extraire_lignes(tache.getResult())
+                    nettoyer()
+                    fin(lignes, None)
+                else:
+                    err = tache.getException()
+                    nettoyer()
+                    fin(None, RuntimeError(str(err) if err is not None else "lecture refusée"))
+                return False
+            if time.time() - debut > 90:
+                nettoyer()
+                fin(None, TimeoutError("la lecture du texte a pris trop de temps"))
+                return False
+        except Exception as e:
+            nettoyer()
+            fin(None, e)
+            return False
+        return True
+    Clock.schedule_interval(surveiller, 0.05)
+
+
+def _ocr_mlkit_interne(im):
+    import threading
+    tmp = dossier_temp() / f"ocr_{uuid.uuid4().hex[:10]}.jpg"
+    im.convert("RGB").save(tmp, format="JPEG", quality=92)
+    resultat, termine = {}, threading.Event()
+
+    def fin(lignes, erreur):
+        resultat["lignes"], resultat["erreur"] = lignes, erreur
+        termine.set()
+    try:
+        from kivy.clock import Clock
+        if threading.current_thread() is threading.main_thread():   # appel direct depuis l'écran : on attend sur place
+            from jnius import autoclass  # type: ignore
+            TextRecognition = autoclass("com.google.mlkit.vision.text.TextRecognition")
+            Options = autoclass("com.google.mlkit.vision.text.latin.TextRecognizerOptions")
+            InputImage = autoclass("com.google.mlkit.vision.common.InputImage")
+            Tasks = autoclass("com.google.android.gms.tasks.Tasks")
+            bmp = autoclass("android.graphics.BitmapFactory").decodeFile(str(tmp))
+            reco = TextRecognition.getClient(Options.DEFAULT_OPTIONS)
             try:
+                return _extraire_lignes(getattr(Tasks, "await")(reco.process(InputImage.fromBitmap(bmp, 0))))
+            finally:
                 bmp.recycle()
-            except Exception:
-                pass
-        if reco is not None:
-            try:
                 reco.close()
-            except Exception:
-                pass
+        Clock.schedule_once(lambda _dt: _ocr_mlkit_principal(tmp, fin), 0)
+        if not termine.wait(120):
+            raise TimeoutError("la lecture du texte n'a pas répondu")
+        if resultat.get("erreur") is not None:
+            raise resultat["erreur"]
+        return resultat["lignes"]
+    finally:
         try:
             tmp.unlink()
         except Exception:
