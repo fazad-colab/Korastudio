@@ -171,8 +171,18 @@ def economie_encre(im, ombres=True, taches=True):
 
 # --------------------------------------------------------------------------- lecture du texte (OCR hors ligne)
 
+_OCR_CACHE = {}
+
+
 def ocr_disponible():
-    """Nom du moteur de lecture utilisable, ou None."""
+    """Nom du moteur de lecture utilisable, ou None (résultat mémorisé : l'import de pytesseract est lent)."""
+    if "moteur" in _OCR_CACHE and _OCR_CACHE["moteur"]:
+        return _OCR_CACHE["moteur"]
+    _OCR_CACHE["moteur"] = _chercher_moteur()
+    return _OCR_CACHE["moteur"]
+
+
+def _chercher_moteur():
     try:
         import compat_android
         compat_android.precharger_classes_java()  # sans effet dans un thread : voir compat_android
@@ -413,10 +423,45 @@ def analyser_lignes(im, lignes, maths_manuscrit=True, im_mesure=None):
         fond, encre = _mesurer_ligne(im_mesure or im, l["boite"])
         h = y2 - y1
         maths = ligne_est_maths(l["texte"])
+        texte_final = en_symboles(l["texte"]) if maths else l["texte"]
         res.append(dict(l, fond=fond, couleur=encre, gras=h > mediane * 1.3 and not maths,
                         maths=maths, manuscrit=bool(maths and maths_manuscrit),
-                        texte_final=en_symboles(l["texte"]) if maths else l["texte"]))
+                        texte_final=texte_final, fiable=_ligne_fiable(texte_final, x2 - x1, h)))
+    _calculer_tailles(res)
     return res
+
+
+def _ligne_fiable(texte, largeur, hauteur):
+    """Vrai si le texte lu a une longueur plausible pour la boîte (≈ 0,5 hauteur par caractère).
+
+    Une écriture à la main ou une photo floue donne des boîtes énormes pour quelques lettres : on ne retape pas
+    ces lignes (l'image d'origine est conservée) plutôt que d'écrire de gros caractères illisibles."""
+    n = len(texte.strip())
+    if n < 4:
+        return True
+    attendu = n * 0.5 * max(hauteur, 1)
+    return 0.6 <= attendu / max(largeur, 1) <= 1.7
+
+
+def _calculer_tailles(lignes):
+    """taille_px : hauteur de caractère maximale de chaque ligne, jamais plus que la hauteur typique de la page ni que
+    l'interligne avec la ligne du dessus (sinon les lignes se chevauchent)."""
+    if not lignes:
+        return
+    ref = statistics.median(l["boite"][3] - l["boite"][1] for l in lignes)
+    for i, l in enumerate(lignes):
+        x1, y1, x2, y2 = l["boite"]
+        taille = min(0.9 * (y2 - y1), 0.9 * 1.25 * ref)
+        for autre in lignes:
+            if autre is l:
+                continue
+            ax1, ay1, ax2, ay2 = autre["boite"]
+            recouvrement = min(x2, ax2) - max(x1, ax1)
+            if ay2 < y2 and recouvrement > 0.3 * min(x2 - x1, ax2 - ax1):
+                pas = y2 - ay2                      # distance entre les lignes de base
+                if pas > 0:
+                    taille = min(taille, 0.95 * pas)
+        l["taille_px"] = max(6.0, taille)
 
 
 _RE_JAMBAGES = re.compile(r"[gjpqyQ,;()\[\]{}/|√∫∑]")
@@ -436,34 +481,73 @@ def _chemin_police(genre_base, gras, police_choisie):
     return trouver_police(famille)
 
 
+def _tailles_finales(lignes, echelle, largeur_a, plafond_abs):
+    """Taille de caractère de chaque ligne retapée, dans l'unité de sortie (points du PDF ou pixels de l'aperçu).
+
+    • estimée d'après la LARGEUR du texte lu (fiable), bornée par la hauteur de la boîte ;
+    • ramenée à ±12 % de la taille habituelle de la page (le texte d'une page est homogène ; titres en gras jusqu'à ×1,6) ;
+    • jamais au-dessus de plafond_abs (une fraction de la hauteur de la page) : plus de caractères géants.
+    largeur_a(ligne, taille) = largeur du texte à cette taille.
+    """
+    cand = {}
+    for l in lignes:
+        if not l.get("fiable", True):
+            continue
+        x1, y1, x2, y2 = l["boite"]
+        th = min(l.get("taille_px", max(6, (y2 - y1) * 0.9)) * echelle, plafond_abs)
+        w = largeur_a(l, th)
+        ajuste = th * ((x2 - x1) * echelle) / w if w > 0 else th
+        cand[id(l)] = (min(max(ajuste, 0.55 * th), 1.5 * th), th)
+    if not cand:
+        return {}
+    mediane = statistics.median(v[0] for v in cand.values())
+    out = {}
+    for l in lignes:
+        if id(l) not in cand:
+            continue
+        ajuste, th = cand[id(l)]
+        haut = 1.6 if l.get("gras") else 1.12
+        t = min(max(ajuste, 0.88 * mediane), haut * mediane, th * 1.5, plafond_abs)
+        out[id(l)] = max(t, 4.0)
+    return out
+
+
 def rendre_apercu(fond, lignes, police_choisie="Auto (sans-serif)"):
-    """Image de la page retapée (pour l'aperçu à l'écran)."""
+    """Image de la page retapée (pour l'aperçu à l'écran). Les lignes douteuses gardent l'image d'origine."""
     out = fond.convert("RGB").copy()
     d = ImageDraw.Draw(out)
     cache = {}
-    for l in lignes:
-        x1, y1, x2, y2 = l["boite"]
-        h = max(6, y2 - y1)
+
+    def chemin_de(l):
         chemin = None
         if l["manuscrit"]:
             man = trouver_police("manuscrit")
             chemin = man if man and police_couvre(man, l["texte_final"]) else None  # sinon carrés « □ »
-        chemin = chemin or _chemin_police("", l["gras"], police_choisie)
-        taille_h = max(8, int(h * 0.92))
+        return chemin or _chemin_police("", l["gras"], police_choisie)
 
-        def police_de(t):
-            cle = (chemin, t)
-            if cle not in cache:
-                cache[cle] = ImageFont.truetype(chemin, t) if chemin else ImageFont.load_default(size=t)
-            return cache[cle]
+    def police_de(chemin, t):
+        t = max(8, int(t))
+        cle = (chemin, t)
+        if cle not in cache:
+            cache[cle] = ImageFont.truetype(chemin, t) if chemin else ImageFont.load_default(size=t)
+        return cache[cle]
 
+    def largeur_a(l, taille):
+        return d.textlength(l["texte_final"], font=police_de(chemin_de(l), taille))
+
+    tailles = _tailles_finales(lignes, 1.0, largeur_a, 0.03 * out.height)
+    for l in lignes:
+        if id(l) not in tailles:
+            continue
+        x1, y1, x2, y2 = l["boite"]
         try:
-            largeur = d.textlength(l["texte_final"], font=police_de(taille_h))
-            taille = taille_h
-            if largeur > 0:  # taille calée sur la largeur de la ligne, bornée par la hauteur mesurée
-                taille = int(max(taille_h * 0.75, min(taille_h * 1.5, taille_h * (x2 - x1) / largeur)))
+            chemin = chemin_de(l)
+            taille = tailles[id(l)]
+            largeur = d.textlength(l["texte_final"], font=police_de(chemin, taille))
+            if largeur > (x2 - x1) > 0:        # trop large pour la ligne : on réduit, on ne déborde jamais
+                taille = max(8, taille * (x2 - x1) / largeur)
             d.text((x1, y2 - _decalage_base(l["texte_final"], taille)), l["texte_final"],
-                   font=police_de(max(8, taille)), fill=l["couleur"], anchor="ls")
+                   font=police_de(chemin, taille), fill=l["couleur"], anchor="ls")
         except Exception:
             continue
     return out
@@ -586,7 +670,8 @@ def apercu_scan(chemin, opts, params=None):
     if opts.get("mode") == MODES_SCAN[1]:
         lignes = analyser_lignes(page, lire_lignes(page), opts.get("maths", True), mesure)
         if lignes:
-            return rendre_apercu(_effacer_texte(page, lignes), lignes, opts.get("police", POLICES_SCAN[0]))
+            return rendre_apercu(_effacer_texte(page, [l for l in lignes if l.get("fiable", True)]), lignes,
+                                 opts.get("police", POLICES_SCAN[0]))
     return page
 
 
@@ -637,33 +722,49 @@ def _poser_page(pdf, page_im, lignes, noms, format_page, retaper, texte_cache, p
     pdf.image(_jpeg(page_im, maxi, qualite), x=ox, y=oy, w=w * s, h=h * s, type="JPEG")
     if not lignes or "n" not in noms:
         return
+    def largeur_a(l, taille):
+        genre = "g" if (l["gras"] and "g" in noms) else "n"
+        pdf.set_font(noms[genre], size=taille)
+        return pdf.get_string_width(l["texte_final"])
+
+    tailles = {}
+    if retaper:
+        try:
+            tailles = _tailles_finales(lignes, s, largeur_a, 0.028 * ph)
+        except Exception:
+            tailles = {}
     for l in lignes:
         x1, y1, x2, y2 = l["boite"]
-        hl = max(4, y2 - y1)
-        texte = l["texte_final"] if retaper else l["texte"]
+        visible = retaper and id(l) in tailles          # ligne douteuse : image d'origine + texte invisible
+        texte = l["texte_final"] if visible else l["texte"]
         man_ok = "m" in noms and police_couvre(trouver_police("manuscrit"), texte)
-        genre = "m" if (retaper and l["manuscrit"] and man_ok) else ("g" if (l["gras"] and "g" in noms) else "n")
-        taille_h = max(4.0, hl * s * 0.9)
+        genre = "m" if (visible and l["manuscrit"] and man_ok) else ("g" if (l["gras"] and "g" in noms) else "n")
+        taille_h = tailles.get(id(l)) or max(4.0, min(l.get("taille_px", (y2 - y1) * 0.9) * s, 0.028 * ph))
         try:
             pdf.set_font(noms[genre], size=taille_h)
             largeur = pdf.get_string_width(texte)
             cible = (x2 - x1) * s
             taille, etire = taille_h, 100.0
-            if largeur > 0 and cible > 0:
-                # taille calée sur la largeur de la ligne, bornée par la hauteur mesurée ;
-                # le reste est absorbé par un léger étirement horizontal
-                taille = max(taille_h * 0.75, min(taille_h * 1.5, taille_h * cible / largeur))
+            if largeur > cible > 0:                         # jamais plus large que la ligne d'origine
+                taille = max(taille_h * 0.5, taille_h * cible / largeur)
                 pdf.set_font(noms[genre], size=taille)
                 largeur = pdf.get_string_width(texte)
-                etire = max(60.0, min(140.0, cible / largeur * 100.0)) if largeur > 0 else 100.0
+                if largeur > cible:
+                    etire = max(70.0, cible / largeur * 100.0)
+            largeur_finale = largeur * etire / 100.0
+            x = ox + x1 * s
+            marge = 12.0
+            if x + largeur_finale > pw - marge:             # jamais en dehors de la feuille
+                x = max(marge, pw - marge - largeur_finale)
+                if x + largeur_finale > pw - marge:
+                    etire = max(50.0, (pw - 2 * marge) / max(largeur, 1) * 100.0)
             try:
                 pdf.set_stretching(etire)
             except Exception:
                 pass
-            x = ox + x1 * s
             y = oy + y2 * s - _decalage_base(texte, taille)
-            pdf.set_text_color(*(l["couleur"] if retaper else (0, 0, 0)))
-            if retaper:
+            pdf.set_text_color(*(l["couleur"] if visible else (0, 0, 0)))
+            if visible:
                 pdf.text(x, y, texte)
             else:
                 with pdf.local_context(text_mode="INVISIBLE"):
@@ -722,7 +823,7 @@ def _scanner_document(fichiers, opts, params, nom="document_scanne", progres=Non
                 except Exception as e:
                     notes.append(f"{Path(chemin).name} : lecture du texte échouée ({e})")
             if retaper and lignes:
-                fond = _effacer_texte(page, lignes)
+                fond = _effacer_texte(page, [l for l in lignes if l.get("fiable", True)])
             else:
                 fond = page
             if stockage_pages is not None:

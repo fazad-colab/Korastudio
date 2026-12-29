@@ -12,6 +12,7 @@ except ImportError:
     pass
 import PIL
 import threading
+from PIL import Image, ImageOps
 from io import BytesIO
 from pathlib import Path
 
@@ -65,9 +66,13 @@ from ui_pro import (T, appliquer_theme, police_pour, Popup, Texte, Carte, CarteR
                     Tuile, LigneMenu, OngletNav, Icone, Barre, champ, liste, ligne, ligne_switch, curseur_reglable,
                     surface, icone)
 from ui_selecteur import SelecteurPopup
+import accords_korastudio
 import formats_fichiers as FF
+from lecteur_client import LECTEUR
+from ui_accords import EcranAccords
 from ui_apercu import LecteurAudio, MiniLecteur, ouvrir_apercu
 from ui_bibliotheque import EcranBibliotheque
+from ui_texture import texture_pil
 from ui_vignettes import BandeVignettes
 
 # Formats proposés à l'import : tout ce que l'application sait ouvrir (plus de 60 formats d'image, 120 d'audio/vidéo).
@@ -545,9 +550,23 @@ class KoraStudioApp(App):
         return self._construire_racine()
 
     def on_start(self):
+        """Rien ne démarre (permissions, mises à jour, serveur) avant que les accords soient acceptés."""
+        if accords_korastudio.accords_valides(str(dossier_donnees())):
+            self._demarrer_services()
+        else:
+            Clock.schedule_once(lambda dt: self._afficher_accords(), 0)
+
+    def _afficher_accords(self):
+        EcranAccords(str(dossier_donnees()), OMNIMATH_META["version"], suite=self._demarrer_services).open()
+
+    def _ouvrir_accords(self, *_):
+        EcranAccords(str(dossier_donnees()), OMNIMATH_META["version"], consultation=True).open()
+
+    def _demarrer_services(self):
         if self.params_app.get("nettoyage_fichiers_temp"):
             nettoyer_temp()
         self._demander_permissions()
+        Clock.schedule_once(lambda dt: LECTEUR.demarrer(), 1.0)   # retrouve une musique déjà en cours dans le service
         self._ev_astuce = Clock.schedule_interval(lambda dt: self._astuce_suivante(), 14)
         if self.params_app.get("mise_a_jour_auto", True):
             self._verifier_maj(forcer=False)
@@ -575,7 +594,9 @@ class KoraStudioApp(App):
             from android.permissions import Permission, request_permissions
             noms = ("READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE",
                     "READ_MEDIA_IMAGES", "READ_MEDIA_VIDEO", "READ_MEDIA_AUDIO")
-            request_permissions([getattr(Permission, n) for n in noms if hasattr(Permission, n)])
+            demandes = [getattr(Permission, n) for n in noms if hasattr(Permission, n)]
+            demandes.append("android.permission.POST_NOTIFICATIONS")   # notification de lecture (Android 13+)
+            request_permissions(demandes)
         except Exception:
             pass  # hors Android
 
@@ -585,6 +606,8 @@ class KoraStudioApp(App):
             if ouverts:  # une fenêtre (aperçu, sélecteur, menu) est ouverte : on ferme d'abord celle-là
                 haut = ouverts[0]
                 getattr(haut, "fermer", haut.dismiss)()
+                return True
+            if self.onglet == "biblio" and self.ecran_biblio.retour():   # revient d'un écran dans « Fichiers »
                 return True
             if self.onglet in ("reglages", "admin"):
                 self._changer_onglet("outils")
@@ -856,9 +879,7 @@ class KoraStudioApp(App):
         return f"{parts[5]}" if len(parts) > 5 else "historique"
 
     def _tex(self, im):
-        tampon = BytesIO()
-        im.convert("RGBA").save(tampon, format="PNG", compress_level=1)
-        return CoreImage(BytesIO(tampon.getvalue()), ext="png").texture
+        return texture_pil(im)
 
     def _demander_nom(self, titre, defaut, ext, multi, suite):
         NomPopup(titre, defaut, ext, multi, suite).open()
@@ -1138,6 +1159,13 @@ class KoraStudioApp(App):
             self.index_apercu = len(self.fichiers_photo) - len(nouveaux)
         self.lbl_photos.text = f"{len(self.fichiers_photo)} photo(s) importée(s)."
         self._sync_photos()
+        if self.fichiers_photo:
+            courante = self.fichiers_photo[self.index_apercu % len(self.fichiers_photo)]
+            if courante not in self._miniatures:      # décodage hors du thread principal : l'écran reste réactif
+                if hasattr(self, "lbl_banniere"):
+                    self.lbl_banniere.text = "Chargement de la photo…"
+                self._precharger_photo(courante, self._maj_infos_visu)
+                return
         self._maj_infos_visu()
 
     def _vider_photos(self, *_):
@@ -1203,9 +1231,35 @@ class KoraStudioApp(App):
             self._maj_infos_visu()
 
     # --- aperçus (miniature en cache, rendu debouncé) + calcul exact du poids en arrière-plan
+    @staticmethod
+    def _miniature_rapide(chemin):
+        """JPEG/PNG sains : décodage directement à taille réduite (5 à 10 fois plus rapide que la photo entière)."""
+        if Path(chemin).suffix.lower() not in (".jpg", ".jpeg", ".png"):
+            return None
+        try:
+            with Image.open(chemin) as im:
+                taille = im.size
+                im.draft("RGB", (1440, 1440))
+                im = ImageOps.exif_transpose(im)
+                im.thumbnail((720, 720))
+                return (im.convert("RGB"), "OK", taille)
+        except Exception:
+            return None            # fichier abîmé : le chemin lent sait le réparer
+
+    def _precharger_photo(self, chemin, suite):
+        """Prépare la miniature dans un thread, puis appelle suite() dans le thread principal (écran jamais figé)."""
+        def tache():
+            self._miniature(chemin)
+            Clock.schedule_once(lambda dt: suite())
+        threading.Thread(target=tache, daemon=True).start()
+
     def _miniature(self, chemin):
         if chemin not in self._miniatures:
             try:
+                rapide = self._miniature_rapide(chemin)
+                if rapide is not None:
+                    self._miniatures[chemin] = rapide
+                    return rapide
                 im, etat = charger_ou_reparer_image(chemin, self.params_app["reparation_auto_images"])
                 taille = im.size
                 im.thumbnail((720, 720))
@@ -2644,6 +2698,14 @@ class KoraStudioApp(App):
         self.lbl_inv = Texte(text="", color=T.MUTED, font_size="12sp")
         c_inv.add_widget(self.lbl_inv)
         box.add_widget(c_inv)
+
+        c_acc = CarteRepliable("Conditions et accords", icone_nom="info")
+        c_acc.add_widget(Texte(text="Conditions d'utilisation, politique de confidentialité, politique de sécurité et "
+                                    "accord de confidentialité de KoraStudio.", color=T.MUTED, font_size="12sp"))
+        b_acc = BoutonPro(text="Lire les documents")
+        b_acc.bind(on_release=self._ouvrir_accords)
+        c_acc.add_widget(b_acc)
+        box.add_widget(c_acc)
 
         c_maj = CarteRepliable("Version et mises à jour", icone_nom="info")
         c_maj.add_widget(Texte(text=f"KoraStudio {OMNIMATH_META['version']}. La vérification lit un petit fichier "

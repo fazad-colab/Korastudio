@@ -22,9 +22,14 @@ presplash.filename = assets/presplash.png
 orientation = portrait
 fullscreen = 0
 
-android.permissions = READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,READ_MEDIA_IMAGES,READ_MEDIA_VIDEO,READ_MEDIA_AUDIO,MANAGE_EXTERNAL_STORAGE,WAKE_LOCK,INTERNET
+android.permissions = READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,READ_MEDIA_IMAGES,READ_MEDIA_VIDEO,READ_MEDIA_AUDIO,MANAGE_EXTERNAL_STORAGE,WAKE_LOCK,FOREGROUND_SERVICE,FOREGROUND_SERVICE_MEDIA_PLAYBACK,POST_NOTIFICATIONS,INTERNET
 
 android.api = 34
+
+# Lecteur de musique en arrière-plan (service Python) + lecteur vidéo plein écran (activité Java)
+services = lecteur:service_lecteur.py:foregroundServiceType=mediaPlayback
+android.add_src = src
+android.add_activities = org.korastudio.VideoActivity
 android.minapi = 24
 android.archs = arm64-v8a
 android.ndk = 25b

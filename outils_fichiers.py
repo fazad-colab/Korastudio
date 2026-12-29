@@ -368,3 +368,147 @@ def action(type_, nom_action, chemin, fmt=None, params=None):
                 "convertir": lambda: convertir_media(chemin, fmt or "MP4", params)}[nom_action]()
     return {"reparer": lambda: reparer_document(chemin, params), "alleger": lambda: alleger_document(chemin, params),
             "convertir": lambda: convertir_document(chemin, fmt or "PDF", params)}[nom_action]()
+
+
+# ------------------------------------------------------------------ convertisseur (comme SHAREit)
+def images_vers_pdf(chemins, params=None, nom=None):
+    """Plusieurs images -> UN PDF (une image par page). Retourne (ok, message, chemin)."""
+    pages = []
+    try:
+        for c in chemins:
+            im = _ouvrir_image(c)
+            if im.mode != "RGB":
+                fond = Image.new("RGB", im.size, (255, 255, 255))
+                rgba = im.convert("RGBA")
+                fond.paste(rgba, mask=rgba.split()[-1])
+                im = fond
+            pages.append(im)
+        if not pages:
+            return False, "Aucune image choisie.", None
+        base = nom or (Path(chemins[0]).stem + ("_et_autres" if len(chemins) > 1 else ""))
+        out = _sortie(chemins[0], ".pdf", params, "")
+        out = M._unique(out.with_name(M.nom_final(base, ".pdf")))
+        pages[0].save(out, "PDF", save_all=True, append_images=pages[1:], resolution=150.0)
+        return True, f"PDF créé ({len(pages)} page(s)) : {out.name}", str(out)
+    except Exception as e:
+        return False, f"Création du PDF impossible : {e}", None
+
+
+def pdf_vers_images(chemin, params=None, progres=None, largeur=1600, format_="JPG"):
+    """Chaque page d'un PDF -> une image, rangées dans un dossier « <nom du pdf> ». Retourne (ok, message, dossier)."""
+    p = Path(chemin)
+    rendre = None
+    try:
+        from ui_apercu import _rendre_pdf_android
+        _rendre_pdf_android(str(p), 0, 200)                      # test : le moteur d'Android est-il disponible ?
+        rendre = lambda i: _rendre_pdf_android(str(p), i, largeur)  # noqa: E731
+    except Exception:
+        try:
+            import pymupdf as fitz  # type: ignore
+        except Exception:
+            try:
+                import fitz  # type: ignore
+            except Exception:
+                return False, "La conversion de PDF en images est disponible sur le téléphone Android.", None
+        doc = fitz.open(str(p))
+
+        def rendre(i):
+            pix = doc[i].get_pixmap(dpi=150)
+            return Image.frombytes("RGB", (pix.width, pix.height), pix.samples), len(doc)
+    try:
+        _im, total = rendre(0)
+        dossier = M._unique(M.dossier_sortie(p, params) / M.nettoyer_nom(p.stem))
+        dossier.mkdir(parents=True, exist_ok=True)
+        ext, fmt = (".png", "PNG") if format_.upper() == "PNG" else (".jpg", "JPEG")
+        for i in range(total):
+            im, _n = rendre(i)
+            im.save(dossier / f"page_{i + 1:03d}{ext}", fmt, **({"quality": 90} if fmt == "JPEG" else {}))
+            if progres:
+                progres(i + 1, total)
+        return True, f"{total} image(s) enregistrée(s) dans {dossier.name}", str(dossier)
+    except Exception as e:
+        return False, f"Conversion impossible : {e}", None
+
+
+# ------------------------------------------------------------------ lecture de tout document
+def _decoder(brut):
+    for enc in ("utf-8-sig", "utf-16", "cp1252", "latin-1"):
+        try:
+            return brut.decode(enc)
+        except Exception:
+            continue
+    return brut.decode("utf-8", "replace")
+
+
+def _ressemble_a_du_texte(brut):
+    """Un fichier de format inconnu est du texte s'il ne contient pas d'octet nul et presque que des caractères imprimables."""
+    if not brut:
+        return True
+    if b"\x00" in brut[:8192]:
+        return False
+    echantillon = _decoder(brut[:8192])
+    imprimables = sum(c.isprintable() or c in "\n\r\t" for c in echantillon)
+    return imprimables / max(len(echantillon), 1) > 0.92
+
+
+def lire_pour_affichage(chemin, max_octets=1_500_000):
+    """Contenu d'un fichier prêt à être affiché : {"genre", "texte", "format", "info"}.
+
+    genre : « code » (police fixe, numéros de ligne), « texte », « tableau », « archive », « pdf », « binaire »."""
+    p = Path(chemin)
+    ext = FF.extension(p)
+    try:
+        taille = p.stat().st_size
+    except OSError as e:
+        return {"genre": "binaire", "texte": "", "format": ext, "info": f"Fichier illisible : {e}"}
+    suite = f"\n\n… fichier tronqué : {FF.taille_lisible(max_octets)} affichés sur {FF.taille_lisible(taille)}." \
+        if taille > max_octets else ""
+    try:
+        if ext == "pdf":
+            return {"genre": "pdf", "texte": "", "format": "pdf", "info": ""}
+        if ext in ("zip", "apk", "jar", "cbz") and zipfile.is_zipfile(p):
+            with zipfile.ZipFile(p) as z:
+                lignes = [f"{i.file_size:>12,d}  {i.filename}".replace(",", " ") for i in z.infolist()[:2000]]
+            return {"genre": "archive", "texte": f"{len(lignes)} élément(s)\n\n" + "\n".join(lignes), "format": ext,
+                    "info": ""}
+        if ext in ("docx", "docm", "odt", "ods", "odp", "pptx", "xlsx", "epub", "rtf", "fb2"):
+            t = texte_du_document(chemin, max_car=400000)
+            if t:
+                return {"genre": "texte", "texte": t, "format": ext, "info": ""}
+        brut = p.read_bytes() if taille <= max_octets else p.open("rb").read(max_octets)
+        if ext in FF.TEXTE_LISIBLE or ext in ("md", "markdown", "csv", "tsv") or _ressemble_a_du_texte(brut):
+            t = _decoder(brut).replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+            genre = "code"
+            if ext in ("json", "geojson", "jsonl") and taille <= max_octets:
+                try:
+                    import json
+                    t = json.dumps(json.loads(t), ensure_ascii=False, indent=2)
+                except Exception:
+                    pass
+            elif ext in ("xml", "xsl", "xslt", "svg", "kml", "gpx", "rss", "atom", "opml") and taille <= 600_000:
+                try:
+                    from xml.dom import minidom
+                    t = "\n".join(l for l in minidom.parseString(t.encode("utf-8")).toprettyxml(indent="  ").split("\n")
+                                  if l.strip())
+                except Exception:
+                    pass
+            elif ext in ("csv", "tsv"):
+                import csv
+                import io
+                sep = "\t" if ext == "tsv" else (";" if t.count(";") > t.count(",") else ",")
+                lignes = list(csv.reader(io.StringIO(t), delimiter=sep))[:3000]
+                if lignes:
+                    n = max(len(l) for l in lignes)
+                    largeurs = [min(28, max((len(l[i]) if i < len(l) else 0) for l in lignes[:300])) for i in range(n)]
+                    t = "\n".join("  ".join((l[i] if i < len(l) else "")[:28].ljust(largeurs[i]) for i in range(n)).rstrip()
+                                  for l in lignes)
+                    genre = "tableau"
+            elif ext in ("html", "htm", "xhtml", "mhtml", "mht"):
+                genre = "html"
+            elif ext in ("txt", "text", "md", "markdown", "log", "nfo", "diz", "rst", "srt", "vtt", "lrc"):
+                genre = "texte"
+            return {"genre": genre, "texte": t + suite, "format": ext, "info": ""}
+    except Exception as e:
+        return {"genre": "binaire", "texte": "", "format": ext, "info": f"Lecture impossible : {e}"}
+    return {"genre": "binaire", "texte": "", "format": ext,
+            "info": f"Format .{ext or '?'} non lisible ici ({FF.taille_lisible(taille)})."}

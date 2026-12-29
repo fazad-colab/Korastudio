@@ -182,10 +182,16 @@ def diagnostic_fond():
 
 
 def _convertir_png(source, cible, max_px):
+    cible = Path(cible)
+    try:   # déjà converti et plus récent que la source : on ne refait pas ce travail (1 à 8 s à chaque lancement)
+        if cible.exists() and cible.stat().st_mtime >= Path(source).stat().st_mtime and cible.stat().st_size > 0:
+            return
+    except Exception:
+        pass
     with Image.open(source) as im:
         im = ImageOps.exif_transpose(im).convert("RGBA")
         im.thumbnail((max_px, max_px), Image.Resampling.LANCZOS)
-        im.save(cible, format="PNG", optimize=True)
+        im.save(cible, format="PNG")
 
 
 def definir_fond_utilisateur(chemin):
@@ -193,6 +199,10 @@ def definir_fond_utilisateur(chemin):
     try:
         cache = dossier_donnees() / "assets_cache"
         cache.mkdir(parents=True, exist_ok=True)
+        try:
+            (cache / "bg_user.png").unlink()
+        except Exception:
+            pass
         _convertir_png(chemin, cache / "bg_user.png", 1600)
         return True
     except Exception:

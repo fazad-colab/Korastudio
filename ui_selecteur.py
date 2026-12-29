@@ -6,6 +6,7 @@
 • même appel qu'avant : SelecteurPopup(titre, extensions, multi, callback, dossier_depart).
 """
 import os
+import threading
 
 from kivy.clock import Clock
 from kivy.graphics import Color, Line, RoundedRectangle
@@ -23,7 +24,8 @@ from ui_vignettes import FABRIQUE, texture_depuis
 from ui_pro import T, BoutonIcone, BoutonPro, Icone, Texte, champ, surface
 
 RACINE = "/storage/emulated/0"
-PAR_PAGE = 60
+PAR_PAGE = 48
+LOT = 8                  # vignettes créées par image affichée : l'écran répond tout de suite
 _ICONES = {"audio": "musique", "video": "video", "document": "note", "image": "image"}
 
 
@@ -76,11 +78,11 @@ class _Fichier(ButtonBehavior, Widget):
         self._vignette = None
         self.icone = Icone(_ICONES.get(self.type_, "fichier"), T.ACCENT, 34)
         self.add_widget(self.icone)
-        self.lbl = Label(text=nom, font_size="10sp", color=T.TEXT, halign="center", valign="middle", shorten=True,
-                         shorten_from="center", max_lines=2)
-        self.lbl_t = Label(text=taille, font_size="9sp", color=T.MUTED, halign="center", valign="middle")
+        nom = nom.replace("[", "(").replace("]", ")")
+        self.lbl = Label(text=f"{nom}\n[size=9sp][color=9a95b5]{taille}[/color][/size]", markup=True, font_size="10sp",
+                         color=T.TEXT, halign="center", valign="middle", shorten=True, shorten_from="center",
+                         max_lines=3)
         self.add_widget(self.lbl)
-        self.add_widget(self.lbl_t)
         self.coche = _Coche()
         self.oeil = _BoutonOeil()
         self.oeil.bind(on_release=lambda *_: on_oeil(chemin))
@@ -97,10 +99,8 @@ class _Fichier(ButtonBehavior, Widget):
         w, h = self.size
         zone = h * 0.72
         self.icone.pos, self.icone.size = (x, y + h - zone), (w, zone)
-        self.lbl.pos, self.lbl.size = (x + dp(3), y + dp(13)), (w - dp(6), max(h - zone - dp(10), 1))
+        self.lbl.pos, self.lbl.size = (x + dp(3), y + dp(2)), (w - dp(6), max(h - zone, 1))
         self.lbl.text_size = self.lbl.size
-        self.lbl_t.pos, self.lbl_t.size = (x, y), (w, dp(14))
-        self.lbl_t.text_size = self.lbl_t.size
         self.coche.pos = (x + dp(5), y + h - dp(29))
         self.oeil.pos = (x + w - dp(39), y + h - dp(39))
         self._l_sel.rounded_rectangle = (x, y, w, h, dp(14))
@@ -235,10 +235,26 @@ class SelecteurPopup(ModalView):
         self.lbl_chemin.text = "Stockage" + (" / " + relatif.replace("/", " / ") if relatif else "")
         for b, chemin in self._raccourcis:
             b.set_bg(T.ACTIVE if chemin == dossier else T.BTN)
-        dossiers, fichiers, self._erreur = [], [], None
+        if self.filtre or self.recherche.text:
+            self.recherche.unbind(text=self._filtrer)
+            self.recherche.text, self.filtre = "", ""
+            self.recherche.bind(text=self._filtrer)
+        self._jeton["annule"] = True
+        self._jeton = {"annule": False}
+        self.contenu.clear_widgets()
+        self.contenu.add_widget(Texte(text="Chargement…", color=T.MUTED, halign="center", size_hint_y=None,
+                                      height=dp(60)))
+        self._maj_bouton()
+        threading.Thread(target=self._lire_dossier, args=(dossier, self._jeton), daemon=True).start()
+
+    def _lire_dossier(self, dossier, jeton):
+        """Parcourt le dossier hors du thread principal : un dossier de 5 000 photos ne fige plus l'écran."""
+        dossiers, fichiers, erreur = [], [], None
         try:
             with os.scandir(dossier) as it:
                 for e in it:
+                    if jeton["annule"]:
+                        return
                     if e.name.startswith("."):
                         continue
                     try:
@@ -249,12 +265,14 @@ class SelecteurPopup(ModalView):
                     except OSError:
                         pass
         except OSError:
-            self._erreur = "Ce dossier est protégé par Android."
+            erreur = "Ce dossier est protégé par Android."
+        Clock.schedule_once(lambda _dt: self._fin_lecture(dossiers, fichiers, erreur, jeton))
+
+    def _fin_lecture(self, dossiers, fichiers, erreur, jeton):
+        if jeton["annule"]:
+            return
+        self._erreur = erreur
         self._dossiers, self._fichiers = sorted(dossiers, key=lambda x: x[0].lower()), fichiers
-        if self.filtre or self.recherche.text:
-            self.recherche.unbind(text=self._filtrer)
-            self.recherche.text, self.filtre = "", ""
-            self.recherche.bind(text=self._filtrer)
         self._afficher()
 
     def _afficher(self, *_):
@@ -285,27 +303,38 @@ class SelecteurPopup(ModalView):
             self._grille = GridLayout(cols=3, spacing=dp(8), size_hint_y=None, row_force_default=True)
             self._grille.bind(width=self._cote_tuiles)
             self.contenu.add_widget(self._grille)
-        medias = []
-        for nom, chemin, stat in self._elements[debut:debut + PAR_PAGE]:
-            t = _Fichier(chemin, nom, FF.taille_lisible(stat.st_size), self._apercu)
-            t.bind(on_release=lambda w, c=chemin: self._basculer(c))
-            t.cocher(chemin in self.selection)
-            self._tuiles[chemin] = t
-            self._grille.add_widget(t)
-            if FF.type_de(chemin) in ("image", "video"):
-                medias.append(chemin)
-        self._cote_tuiles()
-        suite = debut + PAR_PAGE
-        if suite < len(self._elements):
-            b = BoutonPro(text=f"Afficher plus ({len(self._elements) - suite})", variante="texte")
+        fin = min(debut + PAR_PAGE, len(self._elements))
+        jeton, position = self._jeton, [debut]
 
-            def plus(bouton):
-                self.contenu.remove_widget(bouton)
-                self._ajouter_page(suite)
-            b.bind(on_release=plus)
-            self.contenu.add_widget(b)
-        for chemin in medias:
-            FABRIQUE.demander(chemin, lambda d, c=chemin, j=self._jeton: self._poser(c, d, j), self._jeton)
+        def lot(_dt):
+            if jeton["annule"]:
+                return False
+            medias = []
+            for nom, chemin, stat in self._elements[position[0]:min(position[0] + LOT, fin)]:
+                t = _Fichier(chemin, nom, FF.taille_lisible(stat.st_size), self._apercu)
+                t.bind(on_release=lambda w, c=chemin: self._basculer(c))
+                t.cocher(chemin in self.selection)
+                self._tuiles[chemin] = t
+                self._grille.add_widget(t)
+                if FF.type_de(chemin) in ("image", "video"):
+                    medias.append(chemin)
+            position[0] += LOT
+            self._cote_tuiles()
+            for chemin in medias:
+                FABRIQUE.demander(chemin, lambda d, c=chemin, j=jeton: self._poser(c, d, j), jeton)
+            if position[0] >= fin:
+                if fin < len(self._elements):
+                    b = BoutonPro(text=f"Afficher plus ({len(self._elements) - fin})", variante="texte")
+
+                    def plus(bouton):
+                        self.contenu.remove_widget(bouton)
+                        self._ajouter_page(fin)
+                    b.bind(on_release=plus)
+                    self.contenu.add_widget(b)
+                return False
+            return True
+        if self._elements:
+            Clock.schedule_interval(lot, 0)
 
     def _cote_tuiles(self, *_):
         g = self._grille

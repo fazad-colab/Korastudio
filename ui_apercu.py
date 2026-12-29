@@ -6,6 +6,7 @@ n'est jamais écrasé (une copie « _modifie » est créée).
 import gc
 import os
 import threading
+import time
 from io import BytesIO
 from pathlib import Path
 
@@ -13,9 +14,10 @@ from PIL import Image
 from kivy.clock import Clock
 from kivy.core.image import Image as CoreImage
 from kivy.core.window import Window
-from kivy.graphics import Color, Line, Rectangle
+from kivy.graphics import Color, Line, Rectangle, RoundedRectangle
 from kivy.graphics.transformation import Matrix
 from kivy.metrics import dp
+from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.image import Image as KImage
@@ -28,19 +30,17 @@ from kivy.uix.stencilview import StencilView
 from kivy.uix.widget import Widget
 
 import formats_fichiers as FF
-from ui_pro import BoutonIcone, BoutonPro, Icone, T, Texte, surface
+import favoris
+from lecteur_client import LECTEUR
+from ui_texture import texture_pil
+from ui_pro import icone
+from ui_pro import BoutonIcone, BoutonPro, Icone, Popup, T, Texte, surface
 
 MAX_AFFICHAGE = 2200
 
 
 def _texture(im):
-    """Texture Kivy d'une image PIL (JPEG si pas de transparence : bien plus rapide)."""
-    tampon = BytesIO()
-    if im.mode in ("RGBA", "LA", "P"):
-        im.convert("RGBA").save(tampon, "PNG", compress_level=1)
-        return CoreImage(BytesIO(tampon.getvalue()), ext="png").texture
-    im.convert("RGB").save(tampon, "JPEG", quality=92)
-    return CoreImage(BytesIO(tampon.getvalue()), ext="jpg").texture
+    return texture_pil(im)
 
 
 def _enregistrer_copie(im, chemin_source):
@@ -196,13 +196,20 @@ class _Plein(ModalView):
 
 # ============================================================================ photo
 class ApercuImage(_Plein):
-    def __init__(self, chemin, on_modifie=None, **kw):
+    """Visionneuse : on REGARDE (zoom, glisser pour la photo suivante, partager, corbeille).
+    Les outils de modification n'apparaissent que si on touche « Modifier »."""
+
+    def __init__(self, chemin, on_modifie=None, liste=None, index=0, on_supprime=None, **kw):
         super().__init__(Path(chemin).name, **kw)
-        self.chemin, self.on_modifie = str(chemin), on_modifie
+        self.liste = [str(c) for c in liste] if liste else [str(chemin)]
+        self.i = max(0, min(int(index), len(self.liste) - 1))
+        self.chemin, self.on_modifie, self.on_supprime = self.liste[self.i], on_modifie, on_supprime
+        self._gen, self._depart = 0, None
+        self._mode_edition = False
         self.complet = self.affiche = None
         self.modifie = False
         self._mode_rognage = False
-        self._anim = FF.extension(chemin) in ("gif", "apng")
+        self._anim = FF.extension(self.chemin) in ("gif", "apng")
         self.cadre = StencilView()
         self.zone.add_widget(self.cadre)
         self.scatter = Scatter(do_rotation=False, scale_min=0.4, scale_max=12, auto_bring_to_front=False,
@@ -216,9 +223,18 @@ class ApercuImage(_Plein):
         self.rognage.opacity = 0
         self.rognage.disabled = True
         self.cadre.bind(size=self._ajuster, pos=self._ajuster)
+        self.scatter.bind(scale=self._sur_zoom)
         self._construire_barre()
+        self._titre()
         self.info.text = "Chargement…"
-        threading.Thread(target=self._charger, daemon=True).start()
+        threading.Thread(target=self._charger, args=(self._gen, self.chemin), daemon=True).start()
+
+    def _titre(self):
+        n = len(self.liste)
+        self.lbl_titre.text = Path(self.chemin).name + (f"   ({self.i + 1}/{n})" if n > 1 else "")
+
+    def _sur_zoom(self, *_):
+        self.scatter.do_translation = self.scatter.scale > 1.05     # image fixe tant qu'elle n'est pas agrandie
 
     # ---- barre
     def _construire_barre(self):
@@ -227,33 +243,116 @@ class ApercuImage(_Plein):
             self.bouton("Annuler", self._fin_rognage)
             self.bouton("Appliquer", lambda: self._fin_rognage(True), variante="primaire")
             return
-        self.bouton("−", lambda: self._zoom(1 / 1.4))
-        self.bouton("+", lambda: self._zoom(1.4))
-        self.bouton("Tourner", self._tourner)
-        self.bouton("Rogner", self._debut_rognage)
-        if self.modifie:
-            self.bouton("Enregistrer", self._enregistrer, variante="primaire")
+        if self._mode_edition:
+            self.bouton("Tourner", self._tourner)
+            self.bouton("Rogner", self._debut_rognage)
+            if self.modifie:
+                self.bouton("Enregistrer", self._enregistrer, variante="primaire")
+            self.bouton("Terminé", self._quitter_edition)
+            return
+        self.bouton("Partager", self._partager)
+        self.bouton("Modifier", self._entrer_edition)
+        self.bouton("Corbeille", self._corbeille)
+
+    def _entrer_edition(self):
+        self._mode_edition = True
+        self._construire_barre()
+        self.info.text = "Mode modification : tourner ou rogner, puis Enregistrer (une copie est créée)."
+
+    def _quitter_edition(self):
+        self._mode_edition = False
+        self._construire_barre()
+        self._rafraichir() if self.complet is not None else None
+
+    def _partager(self):
+        try:
+            import partage_android
+            ok, msg = partage_android.partager([self.chemin])
+        except Exception as e:
+            ok, msg = False, str(e)
+        self.info.text = msg
+
+    def _corbeille(self):
+        import corbeille
+        ancien = self.chemin
+        ok, msg = corbeille.mettre(ancien)
+        if not ok:
+            self.info.text = msg
+            return
+        if self.on_supprime:
+            self.on_supprime(ancien)
+        self.liste.pop(self.i)
+        if not self.liste:
+            self.dismiss()
+            return
+        self.i = min(self.i, len(self.liste) - 1)
+        self._ouvrir_courant()
+        self.info.text = msg
+
+    # ---- navigation (glisser vers la gauche / la droite)
+    def _aller(self, delta):
+        if len(self.liste) > 1 and not self._mode_rognage:
+            self.i = (self.i + delta) % len(self.liste)
+            self._ouvrir_courant()
+
+    def _ouvrir_courant(self):
+        self.chemin = self.liste[self.i]
+        self._gen += 1
+        self.complet = self.affiche = None
+        self.modifie, self._mode_edition, self._mode_rognage = False, False, False
+        self.rognage.opacity, self.rognage.disabled = 0, True
+        if getattr(self, "_svg_widget", None) is not None:      # retour à l'image normale après un SVG
+            self.scatter.remove_widget(self._svg_widget)
+            self._svg_widget, self._svg_taille = None, None
+            if self.image.parent is None:
+                self.scatter.add_widget(self.image)
+        self.image.texture = None
+        self.image.source = ""
+        self._anim = FF.extension(self.chemin) in ("gif", "apng")
+        self._construire_barre()
+        self._titre()
+        self._ajuster()
+        self.info.text = "Chargement…"
+        threading.Thread(target=self._charger, args=(self._gen, self.chemin), daemon=True).start()
+
+    def on_touch_down(self, touch):
+        if touch.is_double_tap and self.cadre.collide_point(*touch.pos) and not self._mode_rognage:
+            if self.scatter.scale > 1.2:
+                self._ajuster()
+            else:
+                self.scatter.apply_transform(Matrix().scale(2.5, 2.5, 2.5), anchor=self.scatter.to_local(*touch.pos))
+            return True
+        self._depart = touch.pos if self.cadre.collide_point(*touch.pos) else None
+        return super().on_touch_down(touch)
+
+    def on_touch_up(self, touch):
+        depart, self._depart = self._depart, None
+        if (depart and not self._mode_rognage and self.scatter.scale <= 1.05
+                and abs(touch.x - depart[0]) > dp(80) and abs(touch.y - depart[1]) < abs(touch.x - depart[0]) * 0.6):
+            self._aller(-1 if touch.x > depart[0] else 1)       # vers la droite : photo précédente
+            return True
+        return super().on_touch_up(touch)
 
     # ---- chargement
-    def _charger(self):
-        ext = FF.extension(self.chemin)
+    def _charger(self, gen, chemin):
+        ext = FF.extension(chemin)
         try:
             if ext in ("svg", "svgz"):
-                Clock.schedule_once(lambda *_: self._afficher_svg())
+                Clock.schedule_once(lambda *_: gen == self._gen and self._afficher_svg())
                 return
             if self._anim:
-                Clock.schedule_once(lambda *_: self._afficher_anime())
+                Clock.schedule_once(lambda *_: gen == self._gen and self._afficher_anime())
                 return
             import moteur_korastudio as M
-            im, _etat = M.charger_ou_reparer_image(self.chemin, True)
+            im, _etat = M.charger_ou_reparer_image(chemin, True)
             if im.mode not in ("RGB", "RGBA"):
                 im = im.convert("RGBA" if "transparency" in im.info else "RGB")
             if max(im.size) > 4096:              # évite de saturer la mémoire avec les très grandes photos
                 im.thumbnail((4096, 4096))
-            Clock.schedule_once(lambda *_: self._poser(im))
+            Clock.schedule_once(lambda *_: gen == self._gen and self._poser(im))
         except Exception as e:
             message = f"Aperçu impossible : {e}"
-            Clock.schedule_once(lambda *_: setattr(self.info, "text", message))
+            Clock.schedule_once(lambda *_: gen == self._gen and setattr(self.info, "text", message))
 
     def _poser(self, im):
         self.complet = im
@@ -332,15 +431,6 @@ class ApercuImage(_Plein):
             return
         self.scatter.apply_transform(Matrix().scale(facteur, facteur, facteur), anchor=self.scatter.to_local(*centre))
 
-    def on_touch_down(self, touch):
-        if touch.is_double_tap and self.cadre.collide_point(*touch.pos) and not self._mode_rognage:
-            if self.scatter.scale > 1.2:
-                self._ajuster()
-            else:
-                self.scatter.apply_transform(Matrix().scale(2.5, 2.5, 2.5), anchor=self.scatter.to_local(*touch.pos))
-            return True
-        return super().on_touch_down(touch)
-
     # ---- modifications
     def _tourner(self):
         if self.complet is None:
@@ -396,135 +486,7 @@ class ApercuImage(_Plein):
 
 
 # ============================================================================ audio
-class MoteurSon:
-    """Lecture audio : MediaPlayer d'Android si disponible, sinon le lecteur de Kivy."""
-
-    def __init__(self, chemin):
-        self.chemin, self.mp, self.son, self.en_lecture, self._pos_pause = str(chemin), None, None, False, 0.0
-        self.erreur = ""
-        try:
-            from jnius import autoclass  # type: ignore
-            MP = autoclass("android.media.MediaPlayer")
-            self.mp = MP()
-            self.mp.setDataSource(self.chemin)
-            self.mp.prepare()
-            try:                                  # garde le processeur éveillé écran éteint (permission WAKE_LOCK)
-                from jnius import autoclass as _ac  # type: ignore
-                self.mp.setWakeMode(_ac("org.kivy.android.PythonActivity").mActivity, 1)
-            except Exception:
-                pass
-        except Exception:
-            self.mp = None
-            try:
-                from kivy.core.audio import SoundLoader
-                self.son = SoundLoader.load(self.chemin)
-            except Exception:
-                self.son = None
-        if not self.mp and not self.son:
-            self.erreur = "Ce format audio n'est pas lisible ici."
-
-    def duree(self):
-        try:
-            if self.mp:
-                return self.mp.getDuration() / 1000.0
-            return float(self.son.length) if self.son else 0.0
-        except Exception:
-            return 0.0
-
-    def position(self):
-        try:
-            if self.mp:
-                return self.mp.getCurrentPosition() / 1000.0
-            if self.son:
-                return float(self.son.get_pos()) if self.en_lecture else self._pos_pause
-        except Exception:
-            pass
-        return 0.0
-
-    def lire(self):
-        if self.mp:
-            self.mp.start()
-        elif self.son:
-            self.son.play()
-            if self._pos_pause:
-                self.son.seek(self._pos_pause)
-        self.en_lecture = True
-
-    def pause(self):
-        if self.mp:
-            self.mp.pause()
-        elif self.son:
-            self._pos_pause = self.position()
-            self.son.stop()
-        self.en_lecture = False
-
-    def aller_a(self, sec):
-        try:
-            if self.mp:
-                self.mp.seekTo(int(sec * 1000))
-            elif self.son:
-                self._pos_pause = sec
-                if self.en_lecture:
-                    self.son.seek(sec)
-        except Exception:
-            pass
-
-    def fini(self):
-        d = self.duree()
-        try:
-            if self.mp:
-                return not self.mp.isPlaying() and self.en_lecture and d and self.position() >= d - 0.3
-            return bool(self.son) and self.en_lecture and self.son.state == "stop"
-        except Exception:
-            return False
-
-    def liberer(self):
-        try:
-            if self.mp:
-                self.mp.stop()
-                self.mp.release()
-            elif self.son:
-                self.son.stop()
-                self.son.unload()
-        except Exception:
-            pass
-        self.mp = self.son = None
-        self.en_lecture = False
-
-
-# --- un seul morceau à la fois, géré globalement : il continue quand on ferme l'aperçu ou qu'on change d'écran
-_ACTIF = {"moteur": None, "chemin": None, "ecouteurs": []}
-
-
-def moteur_pour(chemin):
-    a, chemin = _ACTIF, str(chemin)
-    if a["moteur"] is not None and a["chemin"] == chemin and not a["moteur"].erreur:
-        return a["moteur"]
-    arreter_audio(notifier=False)
-    a["moteur"], a["chemin"] = MoteurSon(chemin), chemin
-    _prevenir()
-    return a["moteur"]
-
-
-def arreter_audio(notifier=True):
-    a = _ACTIF
-    if a["moteur"] is not None:
-        a["moteur"].liberer()
-    a["moteur"], a["chemin"] = None, None
-    if notifier:
-        _prevenir()
-
-
-def audio_actif():
-    return _ACTIF["moteur"], _ACTIF["chemin"]
-
-
-def _prevenir():
-    for f in list(_ACTIF["ecouteurs"]):
-        try:
-            f()
-        except Exception:
-            pass
+LIBELLE_BOUCLE = {"aucune": "Pas de boucle", "une": "Boucle : ce morceau", "liste": "Boucle : toute la file"}
 
 
 def _mmss(sec):
@@ -533,28 +495,35 @@ def _mmss(sec):
 
 
 class LecteurAudio(BoxLayout):
-    """Petit lecteur réutilisable (aperçu plein écran, fichier importé, sélecteur)."""
+    """Lecteur compact (onglet Média, bandeaux). Le son est joué par le lecteur global (service Android)."""
 
-    def __init__(self, chemin, **kw):
+    def __init__(self, chemin=None, liste=None, index=0, lire=False, **kw):
         kw.setdefault("orientation", "horizontal")
         kw.setdefault("size_hint_y", None)
         kw.setdefault("height", dp(56))
         kw.setdefault("spacing", dp(8))
         super().__init__(**kw)
-        self.moteur = moteur_pour(chemin)
-        self._glisse = False
-        self.bouton = BoutonIcone("lecture", lambda *_: self.basculer(), T.ACCENT, size_hint=(None, None),
+        if chemin and (LECTEUR.chemin != str(chemin) or (liste and LECTEUR.liste != [str(c) for c in liste])):
+            LECTEUR.charger(liste or [chemin], index, lire)
+        elif lire and not LECTEUR.en_lecture:
+            LECTEUR.lire()
+        self._glisse, self._ic = False, None
+        self.bouton = BoutonIcone("lecture", lambda *_: LECTEUR.basculer(), T.ACCENT, size_hint=(None, None),
                                   size=(dp(48), dp(48)), pos_hint={"center_y": 0.5})
         self.add_widget(self.bouton)
         centre = BoxLayout(orientation="vertical")
         self.curseur = Slider(min=0, max=1, value=0, size_hint_y=0.6)
         self.curseur.bind(on_touch_down=self._debut, on_touch_up=self._fin)
-        self.lbl = Label(text=self.moteur.erreur or "0:00 / 0:00", font_size="11sp", color=T.MUTED, size_hint_y=0.4)
+        self.lbl = Label(text="0:00 / 0:00", font_size="11sp", color=T.MUTED, size_hint_y=0.4)
         centre.add_widget(self.curseur)
         centre.add_widget(self.lbl)
         self.add_widget(centre)
-        self._horloge = Clock.schedule_interval(self._tic, 0.25)
-        self._tic()
+        self.b_boucle = BoutonIcone("boucle", lambda *_: LECTEUR.cycler_mode(), T.MUTED, size_hint=(None, None),
+                                    size=(dp(40), dp(40)), pos_hint={"center_y": 0.5})
+        self.add_widget(self.b_boucle)
+        LECTEUR.ecouter(self._maj)
+        self._horloge = Clock.schedule_interval(self._maj, 0.25)
+        self._maj()
 
     def _debut(self, w, touch):
         if w.collide_point(*touch.pos):
@@ -563,35 +532,22 @@ class LecteurAudio(BoxLayout):
     def _fin(self, w, touch):
         if self._glisse:
             self._glisse = False
-            self.moteur.aller_a(self.curseur.value * (self.moteur.duree() or 0))
+            LECTEUR.aller_a(self.curseur.value * (LECTEUR.duree() or 0))
 
-    def basculer(self, *_):
-        if self.moteur.erreur:
-            return
-        if self.moteur.en_lecture:
-            self.moteur.pause()
-        else:
-            self.moteur.lire()
-        self._tic()
-
-    def _tic(self, *_):
-        d = self.moteur.duree()
-        p = self.moteur.position()
-        if self.moteur.fini():
-            self.moteur.en_lecture = False
-            self.moteur.aller_a(0)
-            p = 0
+    def _maj(self, *_):
+        d, p = LECTEUR.duree(), LECTEUR.position()
         if not self._glisse and d:
             self.curseur.value = min(1, p / d)
-        if not self.moteur.erreur:
-            self.lbl.text = f"{_mmss(p)} / {_mmss(d)}"
-        nouvelle = "pause" if self.moteur.en_lecture else "lecture"
-        if getattr(self, "_ic", None) != nouvelle:
-            self._ic = nouvelle
-            self.bouton.remplacer_icone(nouvelle)
+        self.lbl.text = LECTEUR.erreur or f"{_mmss(p)} / {_mmss(d)}"
+        ic = "pause" if LECTEUR.en_lecture else "lecture"
+        if ic != self._ic:
+            self._ic = ic
+            self.bouton.remplacer_icone(ic)
+        self.b_boucle.opacity = 1 if LECTEUR.mode != "aucune" else 0.45
 
     def arreter(self):
-        """Détache l'affichage ; la musique, elle, continue (le bouton ✕ du mini-lecteur l'arrête)."""
+        """Détache l'affichage ; la musique, elle, continue (✕ du bandeau ou de la notification pour l'arrêter)."""
+        LECTEUR.retirer(self._maj)
         try:
             self._horloge.cancel()
         except Exception:
@@ -602,157 +558,372 @@ class MiniLecteur(BoxLayout):
     """Bandeau au-dessus du menu : visible tant qu'un morceau est chargé, sur tous les onglets."""
 
     def __init__(self, **kw):
-        super().__init__(orientation="horizontal", size_hint_y=None, height=0, padding=[dp(10), dp(4)],
-                         spacing=dp(8), opacity=0, **kw)
+        super().__init__(orientation="horizontal", size_hint_y=None, height=0, padding=[dp(8), dp(4)],
+                         spacing=dp(4), opacity=0, **kw)
         surface(self, T.CARD[:3] + (0.95,), rayon=16)
-        self.bouton = BoutonIcone("lecture", lambda *_: self._basculer(), T.ACCENT, size_hint=(None, None),
-                                  size=(dp(40), dp(40)), pos_hint={"center_y": 0.5})
+
+        def bi(nom, action, coul=None, taille=38):
+            b = BoutonIcone(nom, lambda *_: action(), coul or T.TEXT, size_hint=(None, None),
+                            size=(dp(taille), dp(taille)), pos_hint={"center_y": 0.5})
+            self.add_widget(b)
+            return b
         self.titre = Label(text="", font_size="12.5sp", color=T.TEXT, halign="left", valign="middle", shorten=True,
                            shorten_from="center")
         self.titre.bind(size=lambda w, s: setattr(w, "text_size", s))
-        self.add_widget(self.bouton)
-        self.add_widget(self.titre)
-        self.add_widget(BoutonIcone("fermer", lambda *_: arreter_audio(), T.MUTED, size_hint=(None, None),
-                                    size=(dp(40), dp(40)), pos_hint={"center_y": 0.5}))
         self._ic = None
-        _ACTIF["ecouteurs"].append(self._maj)
+        self.b_prec = bi("precedent", LECTEUR.precedent)
+        self.bouton = bi("lecture", LECTEUR.basculer, T.ACCENT)
+        self.b_suiv = bi("suivant", LECTEUR.suivant)
+        self.add_widget(self.titre)
+        self.b_boucle = bi("boucle", LECTEUR.cycler_mode, T.MUTED, 34)
+        bi("fermer", LECTEUR.arreter, T.MUTED, 34)
+        LECTEUR.ecouter(self._maj)
         Clock.schedule_interval(self._maj, 0.5)
 
-    def _basculer(self):
-        m, _c = audio_actif()
-        if m is not None and not m.erreur:
-            m.pause() if m.en_lecture else m.lire()
-            self._maj()
-
     def on_touch_down(self, touch):
-        if self.collide_point(*touch.pos) and self.titre.collide_point(*touch.pos) and self.height > 0:
-            m, c = audio_actif()
-            if c:
-                ouvrir_apercu(c)
+        if self.height > 0 and self.titre.collide_point(*touch.pos):
+            if LECTEUR.chemin:
+                ouvrir_apercu(LECTEUR.chemin)
             return True
         return super().on_touch_down(touch)
 
     def _maj(self, *_):
-        m, c = audio_actif()
-        visible = m is not None
-        self.height, self.opacity = (dp(52), 1) if visible else (0, 0)
-        self.disabled = not visible
-        if visible:
-            self.titre.text = Path(c).name
-            ic = "pause" if m.en_lecture else "lecture"
-            if ic != self._ic:
-                self._ic = ic
-                self.bouton.remplacer_icone(ic)
-            if m.fini():
-                m.en_lecture = False
-                m.aller_a(0)
+        visible = LECTEUR.actif
+        self.height, self.opacity, self.disabled = (dp(54), 1, False) if visible else (0, 0, True)
+        if not visible:
+            return
+        n = LECTEUR.total
+        self.titre.text = LECTEUR.titre + (f"   [{LECTEUR.index + 1}/{n}]" if n > 1 else "")
+        ic = "pause" if LECTEUR.en_lecture else "lecture"
+        if ic != self._ic:
+            self._ic = ic
+            self.bouton.remplacer_icone(ic)
+        for b in (self.b_prec, self.b_suiv):
+            b.opacity = 1 if n > 1 else 0.4
+        self.b_boucle.opacity = 1 if LECTEUR.mode != "aucune" else 0.45
+
+
+class _RangeeFile(ButtonBehavior, BoxLayout):
+    def __init__(self, rang, titre, courant, action, **kw):
+        super().__init__(size_hint_y=None, height=dp(38), padding=[dp(10), 0], spacing=dp(8), **kw)
+        if courant:
+            surface(self, T.PRIMAIRE[:3] + (0.35,), rayon=10, contour=False)
+        self.add_widget(Label(text=f"{rang}", font_size="11sp", color=T.MUTED, size_hint_x=None, width=dp(26)))
+        lbl = Label(text=titre, font_size="12.5sp", color=T.TEXT if courant else T.MUTED, halign="left",
+                    valign="middle", shorten=True, shorten_from="center", bold=courant)
+        lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
+        self.add_widget(lbl)
+        self.bind(on_release=lambda *_: action())
+
+
+class _BoutonRond(ButtonBehavior, Widget):
+    """Bouton rond avec icône (précédent / lecture / suivant du lecteur)."""
+
+    def __init__(self, icone_nom, action, diametre=52, fond=(1, 1, 1, 0.16), couleur=(1, 1, 1, 1), **kw):
+        kw.setdefault("size_hint", (None, None))
+        kw["size"] = (dp(diametre), dp(diametre))
+        super().__init__(**kw)
+        with self.canvas.before:
+            self._c = Color(*fond)
+            self._r = RoundedRectangle(radius=[dp(diametre / 2)])
+        self._couleur = couleur
+        self.ic = Icone(icone_nom, couleur, int(diametre * 0.42))
+        self.add_widget(self.ic)
+        self.bind(pos=self._m, size=self._m)
+        self.bind(on_release=lambda *_: action())
+
+    def _m(self, *_):
+        self._r.pos, self._r.size = self.pos, self.size
+        self.ic.pos, self.ic.size = self.pos, self.size
+
+    def remplacer_icone(self, nom):
+        self.ic._r.texture = icone(nom)
+
+    def teinte(self, couleur):
+        self.ic.teinte.rgba = couleur
+
+
+FOND_AUDIO = (0.0, 0.17, 0.15, 1)
+BLEU = (0.20, 0.52, 1.0, 1)
 
 
 class ApercuAudio(_Plein):
-    def __init__(self, chemin, **kw):
+    """Lecteur plein écran inspiré de SHAREit : pochette, favori, file d'attente, progression,
+    boucle / précédent / lecture / suivant / aléatoire, et menu ⋮ (envoyer, minuterie, détails)."""
+
+    def __init__(self, chemin, liste=None, index=0, lire=False, **kw):
         super().__init__(Path(chemin).name, **kw)
-        centre = BoxLayout(orientation="vertical", padding=dp(24), spacing=dp(18))
-        centre.add_widget(Widget())
-        centre.add_widget(Icone("musique", T.ACCENT, 84, size_hint_y=None, height=dp(110), size_hint_x=1))
-        self.lecteur = LecteurAudio(chemin)
-        centre.add_widget(self.lecteur)
-        centre.add_widget(Texte(text="La musique continue si vous fermez cette fenêtre.", color=T.MUTED,
-                                font_size="11sp", halign="center", size_hint_y=None, height=dp(20)))
-        centre.add_widget(Widget())
+        if LECTEUR.chemin != str(chemin) or (liste and LECTEUR.liste != [str(c) for c in liste]):
+            LECTEUR.charger(liste or [chemin], index, lire)
+        elif lire and not LECTEUR.en_lecture:
+            LECTEUR.lire()
+        self.background_color = FOND_AUDIO
+        # barre du haut à la SHAREit : ⌄  titre  ⋮
+        self.racine.remove_widget(self.racine.children[-1])
+        haut = BoxLayout(size_hint_y=None, height=dp(56), padding=[dp(6), dp(6)])
+        haut.add_widget(BoutonIcone("chevron_bas", lambda *_: self.fermer(), (1, 1, 1, 1), size=(dp(44), dp(44)),
+                                    pos_hint={"center_y": 0.5}))
+        titres = BoxLayout(orientation="vertical")
+        self.lbl_titre = Label(text="", font_size="17sp", bold=True, color=(1, 1, 1, 1), shorten=True,
+                               shorten_from="right", halign="center", valign="bottom")
+        self.lbl_dossier = Label(text="", font_size="12sp", color=(1, 1, 1, 0.55), halign="center", valign="top")
+        for l in (self.lbl_titre, self.lbl_dossier):
+            l.bind(size=lambda w, s: setattr(w, "text_size", s))
+            titres.add_widget(l)
+        haut.add_widget(titres)
+        haut.add_widget(BoutonIcone("points", lambda *_: self._menu(), (1, 1, 1, 1), size=(dp(44), dp(44)),
+                                    pos_hint={"center_y": 0.5}))
+        self.racine.add_widget(haut, index=len(self.racine.children))
+        self.barre.size_hint_y, self.barre.height = None, 0
+
+        centre = BoxLayout(orientation="vertical", padding=[dp(14), dp(4), dp(14), dp(8)], spacing=dp(6))
+        pochette = Widget()
+        with pochette.canvas:
+            Color(0.0, 0.40, 0.36, 1)
+            self._pochette = RoundedRectangle(radius=[dp(4)])
+        pochette.add_widget(Icone("musique", (1, 1, 1, 0.35), 96))
+        self._pochette_w = pochette
+
+        def maj_pochette(w, *_):
+            c = min(w.width, w.height)
+            self._pochette.size = (c, c)
+            self._pochette.pos = (w.x + (w.width - c) / 2, w.y + (w.height - c) / 2)
+            for e in w.children:
+                e.size = (c, c)
+                e.pos = self._pochette.pos
+        pochette.bind(pos=maj_pochette, size=maj_pochette)
+        centre.add_widget(pochette)
+
+        icones = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
+        icones.add_widget(Widget())
+        self.b_fav = _BoutonRond("coeur", self._favori, 44, fond=(0, 0, 0, 0))
+        icones.add_widget(self.b_fav)
+        icones.add_widget(Widget())
+        icones.add_widget(_BoutonRond("dossier_plus", self._enregistrer_liste, 44, fond=(0, 0, 0, 0)))
+        icones.add_widget(Widget())
+        icones.add_widget(_BoutonRond("file", self._ouvrir_file, 44, fond=(0, 0, 0, 0)))
+        icones.add_widget(Widget())
+        centre.add_widget(icones)
+
+        prog = BoxLayout(size_hint_y=None, height=dp(34), spacing=dp(6))
+        self.lbl_t1 = Label(text="00:00", font_size="11.5sp", color=(1, 1, 1, 0.9), size_hint_x=None, width=dp(42))
+        self.lbl_t2 = Label(text="00:00", font_size="11.5sp", color=(1, 1, 1, 0.9), size_hint_x=None, width=dp(42))
+        self.curseur = Slider(min=0, max=1, value=0)
+        self.curseur.bind(on_touch_down=self._debut, on_touch_up=self._fin)
+        prog.add_widget(self.lbl_t1)
+        prog.add_widget(self.curseur)
+        prog.add_widget(self.lbl_t2)
+        centre.add_widget(prog)
+
+        ctrl = BoxLayout(size_hint_y=None, height=dp(88), spacing=dp(10), padding=[dp(4), 0])
+        self.b_boucle = _BoutonRond("boucle", LECTEUR.cycler_mode, 46, fond=(0, 0, 0, 0))
+        self.b_prec = _BoutonRond("precedent", LECTEUR.precedent, 52, pos_hint={"center_y": 0.5})
+        self.bouton = _BoutonRond("lecture", LECTEUR.basculer, 76, fond=(1, 1, 1, 1), couleur=BLEU)
+        self.b_suiv = _BoutonRond("suivant", LECTEUR.suivant, 52)
+        self.b_alea = _BoutonRond("aleatoire", LECTEUR.basculer_aleatoire, 46, fond=(0, 0, 0, 0))
+        for b in (self.b_boucle, self.b_prec, self.bouton, self.b_suiv, self.b_alea):
+            b.pos_hint = {"center_y": 0.5}
+        ctrl.add_widget(self.b_boucle)
+        ctrl.add_widget(Widget())
+        ctrl.add_widget(self.b_prec)
+        ctrl.add_widget(self.bouton)
+        ctrl.add_widget(self.b_suiv)
+        ctrl.add_widget(Widget())
+        ctrl.add_widget(self.b_alea)
+        centre.add_widget(ctrl)
         self.zone.add_widget(centre)
-        self.info.text = f"{FF.extension(chemin).upper()}  •  {FF.taille_lisible(os.path.getsize(chemin))}"
+        self.info.height, self.info.size_hint_y = 0, None
+        self._glisse, self._ic, self._etat_icones = False, None, None
+        LECTEUR.ecouter(self._maj)
+        self._horloge = Clock.schedule_interval(self._maj, 0.25)
+        self._maj()
+
+    def _debut(self, w, touch):
+        if w.collide_point(*touch.pos):
+            self._glisse = True
+
+    def _fin(self, w, touch):
+        if self._glisse:
+            self._glisse = False
+            LECTEUR.aller_a(self.curseur.value * (LECTEUR.duree() or 0))
+
+    def _maj(self, *_):
+        d, p = LECTEUR.duree(), LECTEUR.position()
+        if not self._glisse and d:
+            self.curseur.value = min(1, p / d)
+        self.lbl_t1.text, self.lbl_t2.text = _mmss(p), _mmss(d)
+        self.lbl_titre.text = LECTEUR.titre or "Aucun morceau"
+        self.lbl_dossier.text = LECTEUR.erreur or (Path(LECTEUR.chemin).parent.name if LECTEUR.chemin else "")
+        etat = (LECTEUR.en_lecture, LECTEUR.mode, LECTEUR.aleatoire, LECTEUR.chemin, LECTEUR.total)
+        if etat == self._etat_icones:
+            return
+        self._etat_icones = etat
+        self.bouton.remplacer_icone("pause" if LECTEUR.en_lecture else "lecture")
+        self.b_boucle.remplacer_icone("boucle1" if LECTEUR.mode == "une" else "boucle")
+        self.b_boucle.opacity = 1 if LECTEUR.mode != "aucune" else 0.6
+        self.b_alea.opacity = 1 if LECTEUR.aleatoire else 0.6
+        self.b_boucle.ic.opacity = self.b_alea.ic.opacity = 1
+        self._teinte(self.b_boucle, BLEU if LECTEUR.mode != "aucune" else (1, 1, 1, 0.85))
+        self._teinte(self.b_alea, BLEU if LECTEUR.aleatoire else (1, 1, 1, 0.85))
+        fav = bool(LECTEUR.chemin) and favoris.est_favori(LECTEUR.chemin)
+        self.b_fav.remplacer_icone("coeur_plein" if fav else "coeur")
+        self._teinte(self.b_fav, (1.0, 0.35, 0.45, 1) if fav else (1, 1, 1, 0.85))
+        for b in (self.b_prec, self.b_suiv):
+            b.opacity = 1 if LECTEUR.total > 1 else 0.4
+
+    @staticmethod
+    def _teinte(bouton, couleur):
+        bouton.teinte(couleur)
+
+    # ---- actions
+    def _favori(self):
+        if LECTEUR.chemin:
+            favoris.basculer_favori(LECTEUR.chemin)
+            self._etat_icones = None
+            self._maj()
+
+    def _enregistrer_liste(self):
+        liste = LECTEUR.liste
+        if liste:
+            nom = favoris.enregistrer_liste("", liste)
+            self._petit_message(f"File enregistrée : « {nom} »")
+
+    def _petit_message(self, texte):
+        box = BoxLayout(orientation="vertical", padding=dp(14), spacing=dp(10))
+        box.add_widget(Texte(text=texte, halign="center"))
+        pop = Popup(title="", content=box, size_hint=(0.85, None), height=dp(150))
+        b = BoutonPro(text="OK", variante="primaire", height=dp(42), size_hint_y=None)
+        b.bind(on_release=lambda *_: pop.dismiss())
+        box.add_widget(b)
+        pop.open()
+
+    def _ouvrir_file(self):
+        box = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(6))
+        sv = ScrollView(do_scroll_x=False, bar_width=dp(3))
+        lst = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(4))
+        lst.bind(minimum_height=lst.setter("height"))
+        pop = Popup(title=f"File d'attente ({LECTEUR.total})", content=box, size_hint=(0.94, 0.75))
+        for i, c in enumerate(LECTEUR.liste[:200]):
+            lst.add_widget(_RangeeFile(i + 1, Path(c).stem, i == LECTEUR.index,
+                                       lambda i=i: (LECTEUR.charger(LECTEUR.liste, i), pop.dismiss())))
+        sv.add_widget(lst)
+        box.add_widget(sv)
+        rang = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        b1 = BoutonPro(text="Vider la file", variante="doux")
+        b1.bind(on_release=lambda *_: (LECTEUR.vider_file(), pop.dismiss()))
+        b2 = BoutonPro(text="Fermer")
+        b2.bind(on_release=lambda *_: pop.dismiss())
+        rang.add_widget(b1)
+        rang.add_widget(b2)
+        box.add_widget(rang)
+        pop.open()
+
+    def _menu(self):
+        box = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(6))
+        pop = Popup(title="", content=box, size_hint=(0.86, None), height=dp(330))
+
+        def entree(texte, icone_nom, action):
+            b = BoutonPro(text=texte, icone_nom=icone_nom, height=dp(46))
+            b.bind(on_release=lambda *_: (pop.dismiss(), action()))
+            box.add_widget(b)
+        entree("Envoyer", "envoyer", self._envoyer)
+        restant = LECTEUR.arret_dans
+        entree("Minuterie de mise en sommeil" + (f"  ({restant // 60 + 1} min)" if restant else ""), "horloge",
+               self._minuterie)
+        entree("Détails du morceau", "info", self._details)
+        entree("Enregistrer la file en liste de lecture", "dossier_plus", self._enregistrer_liste)
+        entree("Vider la file d'attente", "corbeille", LECTEUR.vider_file)
+        pop.open()
+
+    def _envoyer(self):
+        try:
+            import partage_android
+            ok, msg = partage_android.partager([LECTEUR.chemin])
+        except Exception as e:
+            ok, msg = False, str(e)
+        if not ok:
+            self._petit_message(msg)
+
+    def _minuterie(self):
+        box = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(6))
+        pop = Popup(title="Minuterie de mise en sommeil", content=box, size_hint=(0.86, None), height=dp(400))
+        for minutes in (15, 30, 45, 60, 90):
+            b = BoutonPro(text=f"Arrêter dans {minutes} min", height=dp(44))
+            b.bind(on_release=lambda *_, m=minutes: (LECTEUR.regler_minuterie(m), pop.dismiss()))
+            box.add_widget(b)
+        b = BoutonPro(text="Désactiver la minuterie", variante="doux", height=dp(44))
+        b.bind(on_release=lambda *_: (LECTEUR.regler_minuterie(0), pop.dismiss()))
+        box.add_widget(b)
+        pop.open()
+
+    def _details(self):
+        c = LECTEUR.chemin
+        if not c or not os.path.isfile(c):
+            return
+        taille, d = os.path.getsize(c), LECTEUR.duree()
+        lignes = [f"Titre : {Path(c).stem}", f"Format : {FF.extension(c).upper()}", f"Taille : {FF.taille_lisible(taille)}",
+                  f"Durée : {_mmss(d)}"]
+        if d:
+            lignes.append(f"Débit moyen : {int(taille * 8 / d / 1000)} kbit/s")
+        lignes += [f"Dossier : {Path(c).parent}", f"Modifié le : {time.strftime('%d/%m/%Y %H:%M', time.localtime(os.path.getmtime(c)))}"]
+        self._petit_message("\n".join(lignes))
 
     def fermer(self):
-        self.lecteur.arreter()
-        super().fermer()
+        LECTEUR.retirer(self._maj)
+        try:
+            self._horloge.cancel()
+        except Exception:
+            pass
+        super().fermer()           # la musique continue : bandeau et notification restent
 
 
 # ============================================================================ vidéo
-class _VideoNative:
-    """VideoView d'Android posée par-dessus la fenêtre, entre la barre du haut et le bas de l'écran."""
+class ApercuVideo(_Plein):
+    """Ouvre le lecteur vidéo plein écran d'Android (activité VideoActivity), puis se referme tout seul.
 
-    def __init__(self, chemin, marge_haut, marge_bas):
-        from android.runnable import run_on_ui_thread  # type: ignore
-        self.vue = None
-        self._chemin, self._haut, self._bas = str(chemin), int(marge_haut), int(marge_bas)
-        self.erreur = None
-        run_on_ui_thread(self._creer)()
+    Si ce lecteur n'est pas disponible, la vidéo s'ouvre avec le lecteur du téléphone."""
 
-    def _creer(self):
+    def __init__(self, chemin, liste=None, index=0, **kw):
+        super().__init__(Path(chemin).name, **kw)
+        self.chemin = str(chemin)
+        self.liste = [str(c) for c in liste] if liste else [self.chemin]
+        self.index = max(0, min(int(index), len(self.liste) - 1))
+        self.barre.size_hint_y, self.barre.height = None, 0
+        self.info.text = f"{FF.extension(chemin).upper()}  •  {FF.taille_lisible(os.path.getsize(chemin))}"
+        self.zone.add_widget(Texte(text="Ouverture de la vidéo…", color=T.MUTED, halign="center"))
+        Clock.schedule_once(self._lancer, 0.1)
+
+    def _lancer(self, *_):
         try:
             from jnius import autoclass  # type: ignore
             act = autoclass("org.kivy.android.PythonActivity").mActivity
-            VideoView = autoclass("android.widget.VideoView")
-            Controleur = autoclass("android.widget.MediaController")
-            Params = autoclass("android.widget.FrameLayout$LayoutParams")
-            vue = VideoView(act)
-            vue.setVideoPath(self._chemin)
-            ctrl = Controleur(act)
-            ctrl.setAnchorView(vue)
-            vue.setMediaController(ctrl)
-            lp = Params(-1, -1)
-            lp.setMargins(0, self._haut, 0, self._bas)
-            act.addContentView(vue, lp)
-            vue.requestFocus()
-            vue.start()
-            self.vue = vue
+            intent = autoclass("android.content.Intent")()
+            intent.setClassName(act.getPackageName(), "org.korastudio.VideoActivity")
+            import json
+            intent.putExtra("chemin", self.chemin)
+            intent.putExtra("liste", json.dumps(self.liste))
+            intent.putExtra("index", int(self.index))
+            intent.putExtra("boucle", False)
+            act.startActivity(intent)
+            Clock.schedule_once(lambda *_: self.dismiss(), 0.4)       # on revient ici en quittant la vidéo
+            return
         except Exception as e:
-            self.erreur = e
-
-    def fermer(self):
-        try:
-            from android.runnable import run_on_ui_thread  # type: ignore
-
-            def retirer():
-                try:
-                    v = self.vue
-                    if v is not None:
-                        v.stopPlayback()
-                        parent = v.getParent()
-                        if parent is not None:
-                            parent.removeView(v)
-                except Exception:
-                    pass
-                self.vue = None
-            run_on_ui_thread(retirer)()
-        except Exception:
-            pass
-
-
-class ApercuVideo(_Plein):
-    def __init__(self, chemin, **kw):
-        super().__init__(Path(chemin).name, **kw)
-        self.chemin = str(chemin)
-        self.natif = None
-        self.barre.size_hint_y, self.barre.height = None, 0
-        self.info.text = f"{FF.extension(chemin).upper()}  •  {FF.taille_lisible(os.path.getsize(chemin))}"
-        Clock.schedule_once(self._demarrer, 0.15)    # attend que la fenêtre soit dessinée pour mesurer les marges
-
-    def _demarrer(self, *_):
-        try:
-            haut = Window.height - self.zone.top           # barre du titre (en pixels)
-            bas = self.zone.y                              # barre d'information
-            self.natif = _VideoNative(self.chemin, max(haut, 0), max(bas, 0))
-            Clock.schedule_once(self._verifier, 0.8)
-        except Exception:
-            self._repli()
-
-    def _verifier(self, *_):
-        if self.natif is not None and self.natif.erreur is not None:
-            self._repli()
+            self._raison = str(e)[:160]
+        self._repli()
 
     def _repli(self):
-        self.natif = None
+        self.zone.clear_widgets()
         centre = BoxLayout(orientation="vertical", padding=dp(24), spacing=dp(14))
         centre.add_widget(Widget())
         centre.add_widget(Icone("video", T.ACCENT, 84, size_hint_y=None, height=dp(110)))
-        centre.add_widget(Texte(text="La lecture dans l'application n'est pas disponible ici : "
-                                     "le lecteur de votre téléphone va s'en charger.", halign="center", color=T.MUTED))
-        self.zone.add_widget(centre)
+        centre.add_widget(Texte(text="La lecture se fait avec le lecteur de votre téléphone."
+                                     + (f"\n({getattr(self, '_raison', '')})" if getattr(self, "_raison", "") else ""),
+                                halign="center", color=T.MUTED))
         b = BoutonPro(text="Lire la vidéo", variante="primaire", size_hint_y=None, height=dp(46))
         b.bind(on_release=lambda *_: self._externe())
         centre.add_widget(b)
         centre.add_widget(Widget())
+        self.zone.add_widget(centre)
 
     def _externe(self):
         try:
@@ -761,11 +932,6 @@ class ApercuVideo(_Plein):
         except Exception as e:
             ok, msg = False, str(e)
         self.info.text = msg
-
-    def fermer(self):
-        if self.natif is not None:
-            self.natif.fermer()
-        super().fermer()
 
 
 # ============================================================================ document
@@ -803,39 +969,127 @@ def _rendre_pdf_android(chemin, page, largeur=1100):
         pfd.close()
 
 
+_POLICE_MONO = Path(__file__).parent / "assets" / "fonts" / "DejaVuSansMono.ttf"
+
+
 class ApercuDocument(_Plein):
+    """Lecteur de documents : texte, code (police fixe + numéros de ligne), HTML (texte ou code), XML / JSON mis en
+    forme, tableaux CSV, archives, PDF (page par page), Word / Excel / PowerPoint / OpenDocument / EPUB (texte)."""
+
+    LIGNES = 400
+
     def __init__(self, chemin, **kw):
         super().__init__(Path(chemin).name, **kw)
-        self.chemin, self.page, self.nb = str(chemin), 0, 1
+        self.chemin, self.page, self.nb, self.taille_police = str(chemin), 0, 1, 12.5
+        self.r, self.html_code, self.sv = None, False, None
         self.info.text = "Chargement…"
-        if FF.extension(chemin) == "pdf":
-            self._mode_pdf()
-        else:
-            self._mode_texte()
+        threading.Thread(target=self._lire, daemon=True).start()
 
-    def _mode_texte(self):
+    def _lire(self):
         import outils_fichiers as O
-        texte = O.texte_du_document(self.chemin, 30000)
-        if not texte:
-            self._repli("Ce format ne peut pas être affiché ici.")
-            return
-        sv = ScrollView(do_scroll_x=False, bar_width=dp(4))
-        lbl = Label(text=texte, font_size="13sp", color=T.TEXT, halign="left", valign="top", size_hint_y=None,
-                    padding=(dp(14), dp(10)))
-        lbl.bind(width=lambda w, v: setattr(w, "text_size", (v - dp(28), None)))
-        lbl.bind(texture_size=lambda w, s: setattr(w, "height", s[1] + dp(20)))
-        sv.add_widget(lbl)
-        self.zone.add_widget(sv)
-        self.info.text = f"{FF.extension(self.chemin).upper()}  •  {FF.taille_lisible(os.path.getsize(self.chemin))}"
+        r = O.lire_pour_affichage(self.chemin)
+        Clock.schedule_once(lambda *_: self._montrer(r))
+
+    def _montrer(self, r):
+        self.r = r
+        genre = r["genre"]
+        if genre == "pdf":
+            return self._mode_pdf()
+        if genre == "binaire":
+            return self._repli(r["info"] or "Ce format ne peut pas être affiché ici.")
+        if genre == "html":
+            import re
+            import html as _h
+            t = re.sub(r"(?is)<(script|style).*?</\1>", "", r["texte"])
+            t = re.sub(r"(?i)<br\s*/?>|</(p|div|h[1-6]|li|tr)>", "\n", t)
+            t = _h.unescape(re.sub(r"<[^>]+>", "", t))
+            r["texte_lisible"] = re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+", " ", t)).strip()
+        self._lignes = (r["texte"] or "").split("\n")
+        self._construire_barre_texte()
+        self._afficher_page()
+
+    # ---- texte
+    def _construire_barre_texte(self):
+        self.barre.clear_widgets()
+        self.bouton("A−", lambda: self._police(-1.5))
+        self.bouton("A+", lambda: self._police(1.5))
+        if self.r["genre"] == "html":
+            self.b_html = self.bouton("Voir le code", self._basculer_html)
+        if len(self._lignes) > self.LIGNES and not (self.r["genre"] == "html" and not self.html_code):
+            self.bouton("Précédent", lambda: self._tourner(-1))
+            self.bouton("Suivant", lambda: self._tourner(1))
         self.bouton("Ouvrir ailleurs", self._externe)
 
+    def _police(self, delta):
+        self.taille_police = max(8, min(24, self.taille_police + delta))
+        self._afficher_page()
+
+    def _basculer_html(self):
+        self.html_code = not self.html_code
+        self.page = 0
+        self._construire_barre_texte()
+        self._afficher_page()
+
+    def _tourner(self, delta):
+        nb = max(1, -(-len(self._lignes) // self.LIGNES))
+        self.page = max(0, min(nb - 1, self.page + delta))
+        self._afficher_page()
+
+    def _afficher_page(self):
+        r, genre = self.r, self.r["genre"]
+        lisible = genre == "html" and not self.html_code
+        police = None if (genre in ("texte",) or lisible) else (str(_POLICE_MONO) if _POLICE_MONO.exists() else None)
+        if lisible:
+            lignes = r["texte_lisible"].split("\n")
+        else:
+            lignes = self._lignes
+        debut = 0 if lisible else self.page * self.LIGNES
+        morceau = lignes if lisible else lignes[debut:debut + self.LIGNES]
+        self.zone.clear_widgets()
+        enroule = genre in ("texte",) or lisible
+        sv = ScrollView(do_scroll_x=not enroule, bar_width=dp(4))
+        rang = BoxLayout(size_hint=(None if not enroule else 1, None))
+        kw = {"font_name": police} if police else {}
+        corps = Label(text="\n".join(morceau), font_size=f"{self.taille_police}sp", color=T.TEXT, halign="left",
+                      valign="top", size_hint=(1 if enroule else None, None), padding=(dp(8), dp(6)), **kw)
+        if enroule:
+            corps.bind(width=lambda w, v: setattr(w, "text_size", (v - dp(16), None)))
+        else:
+            corps.text_size = (None, None)
+        corps.bind(texture_size=lambda w, s: self._ajuster(rang, w, s, enroule))
+        if not enroule and genre in ("code", "html", "tableau"):
+            gouttiere = Label(text="\n".join(str(debut + i + 1) for i in range(len(morceau))),
+                              font_size=f"{self.taille_police}sp", color=T.MUTED, halign="right", valign="top",
+                              size_hint=(None, None), padding=(dp(6), dp(6)), **kw)
+            gouttiere.bind(texture_size=lambda w, s: setattr(w, "size", (s[0] + dp(4), s[1])))
+            rang.add_widget(gouttiere)
+        rang.add_widget(corps)
+        sv.add_widget(rang)
+        self.zone.add_widget(sv)
+        self.sv = sv
+        nb = max(1, -(-len(lignes) // self.LIGNES))
+        taille = os.path.getsize(self.chemin) if os.path.exists(self.chemin) else 0
+        self.info.text = (f"{FF.extension(self.chemin).upper() or 'Texte'}  •  {FF.taille_lisible(taille)}  •  "
+                          f"{len(lignes)} ligne(s)" + (f"  •  page {self.page + 1}/{nb}" if nb > 1 and not lisible else ""))
+
+    @staticmethod
+    def _ajuster(rang, corps, s, enroule):
+        corps.height = s[1] + dp(12)
+        rang.height = corps.height
+        if not enroule:
+            corps.width = s[0] + dp(16)
+            rang.width = corps.width + sum(c.width for c in rang.children if c is not corps)
+
+    # ---- PDF
     def _mode_pdf(self):
+        self.zone.clear_widgets()
         self.vue = KImage(allow_stretch=True, keep_ratio=True, size_hint=(None, None))
         self.vue.fit_mode = "contain"
         self.scatter = Scatter(do_rotation=False, scale_min=0.5, scale_max=8, size_hint=(None, None))
         self.scatter.add_widget(self.vue)
         self.zone.add_widget(self.scatter)
         self.zone.bind(size=self._ajuster_pdf, pos=self._ajuster_pdf)
+        self.barre.clear_widgets()
         self.bouton("Précédente", lambda: self._aller(-1))
         self.bouton("Suivante", lambda: self._aller(1))
         self.bouton("Ouvrir ailleurs", self._externe)
@@ -847,7 +1101,7 @@ class ApercuDocument(_Plein):
         def tache():
             try:
                 im, n = _rendre_pdf_android(self.chemin, self.page)
-                Clock.schedule_once(lambda *_: self._montrer(im, n))
+                Clock.schedule_once(lambda *_: self._montrer_pdf(im, n))
             except Exception as e:
                 raison = str(e)[:140]
                 Clock.schedule_once(lambda *_: self._repli(
@@ -861,12 +1115,13 @@ class ApercuDocument(_Plein):
         self.vue.size = self.zone.size
         self.vue.pos = (0, 0)
 
-    def _montrer(self, im, n):
+    def _montrer_pdf(self, im, n):
         self.nb = n
         self.vue.texture = _texture(im)
         self._ajuster_pdf()
-        self.info.text = f"Page {self.page + 1} / {n}"
+        self.info.text = f"PDF  •  page {self.page + 1} / {n}"
 
+    # ---- repli
     def _repli(self, message):
         self.zone.clear_widgets()
         self.zone.add_widget(Texte(text=message, halign="center", color=T.MUTED))
@@ -884,12 +1139,12 @@ class ApercuDocument(_Plein):
 
 
 # ============================================================================ point d'entrée
-def ouvrir_apercu(chemin, on_modifie=None):
+def ouvrir_apercu(chemin, on_modifie=None, liste=None, index=0, lire=False, on_supprime=None):
     """Ouvre l'aperçu adapté au type de fichier. Retourne la fenêtre (ou None si fichier introuvable)."""
     if not chemin or not os.path.isfile(str(chemin)):
         return None
     type_ = FF.type_de(chemin) or ("image" if FF.affichable_par_pil(chemin) else "document")
-    fenetre = {"image": lambda: ApercuImage(chemin, on_modifie), "audio": lambda: ApercuAudio(chemin),
-               "video": lambda: ApercuVideo(chemin), "document": lambda: ApercuDocument(chemin)}[type_]()
+    fenetre = {"image": lambda: ApercuImage(chemin, on_modifie, liste, index, on_supprime), "audio": lambda: ApercuAudio(chemin, liste, index, lire),
+               "video": lambda: ApercuVideo(chemin, liste, index), "document": lambda: ApercuDocument(chemin)}[type_]()
     fenetre.open()
     return fenetre

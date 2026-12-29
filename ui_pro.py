@@ -456,6 +456,24 @@ class OptionPro(SpinnerOption):
 
 
 class _Liste(Spinner):
+    """Liste déroulante dont le menu n'est construit qu'à la première ouverture (27 listes au démarrage = 2 à 3 s)."""
+    _pret = False
+
+    def _build_dropdown(self, *a):
+        if self._pret:
+            super()._build_dropdown(*a)
+
+    def _update_dropdown(self, *a, **kw):
+        if self._pret:
+            super()._update_dropdown(*a, **kw)
+
+    def _toggle_dropdown(self, *a):
+        if not self._pret:
+            self._pret = True
+            super()._build_dropdown()
+            super()._update_dropdown()
+        super()._toggle_dropdown(*a)
+
     def __init__(self, **kw):
         super().__init__(**kw)
         self.background_normal = self.background_down = ""
