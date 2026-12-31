@@ -3,7 +3,6 @@
 Point d'entrée : ouvrir_apercu(chemin, on_modifie=None). Rien n'est modifié sans « Enregistrer » ; l'original
 n'est jamais écrasé (une copie « _modifie » est créée).
 """
-import gc
 import os
 import threading
 import time
@@ -33,8 +32,11 @@ import formats_fichiers as FF
 import favoris
 from lecteur_client import LECTEUR
 from ui_texture import texture_pil
+from ui_outils_doc import OutilsDocument
+from ui_doc_styles import StylesDocument
 from ui_pro import icone
 from ui_pro import BoutonIcone, BoutonPro, Icone, Popup, T, Texte, surface
+from ui_visionneuse import HabillagePhoto
 
 MAX_AFFICHAGE = 2200
 
@@ -168,7 +170,7 @@ class _Plein(ModalView):
         super().__init__(size_hint=(1, 1), auto_dismiss=False, background="", background_color=(0.02, 0.015, 0.04, 1),
                          overlay_color=(0, 0, 0, 1), **kw)
         self.racine = BoxLayout(orientation="vertical")
-        haut = BoxLayout(size_hint_y=None, height=dp(54), padding=[dp(10), dp(6)], spacing=dp(8))
+        self.haut = haut = BoxLayout(size_hint_y=None, height=dp(54), padding=[dp(10), dp(6)], spacing=dp(8))
         self.lbl_titre = Label(text=titre, font_size="14sp", color=T.TEXT, halign="left", valign="middle",
                                shorten=True, shorten_from="center")
         self.lbl_titre.bind(size=lambda w, s: setattr(w, "text_size", s))
@@ -184,6 +186,39 @@ class _Plein(ModalView):
         self.racine.add_widget(self.info)
         self.add_widget(self.racine)
 
+    # ---- un toucher court (sans glisser) masque ou affiche les boutons
+    TOUCHER_MASQUE = False
+    GARDER_PLACE = False          # vrai : la photo ne bouge pas et garde son zoom
+    _masque, _attente = False, None
+
+    def on_touch_down(self, touch):
+        if touch.is_double_tap and self._attente:       # double toucher = zoom, pas masquage
+            self._attente.cancel()
+            self._attente = None
+        return super().on_touch_down(touch)
+
+    def on_touch_up(self, touch):
+        fait = super().on_touch_up(touch)
+        if (self.TOUCHER_MASQUE and self.zone.collide_point(*touch.pos) and not touch.is_mouse_scrolling
+                and not touch.is_double_tap and not touch.ud.get("bascule")
+                and abs(touch.x - touch.ox) < dp(10) and abs(touch.y - touch.oy) < dp(10)
+                and time.time() - touch.time_start < 0.35 and self._peut_masquer()):
+            touch.ud["bascule"] = True
+            self._attente = Clock.schedule_once(self._basculer_barres, 0.3)
+        return fait
+
+    def _peut_masquer(self):
+        return True
+
+    def _basculer_barres(self, *_):
+        self._attente, self._masque = None, not self._masque
+        if self._masque:
+            self._barres = [(w, w.height) for w in self.racine.children if w is not self.zone]
+        for w, h in self._barres:
+            w.opacity, w.disabled = (0, True) if self._masque else (1, False)
+            if not self.GARDER_PLACE:
+                w.height = 0 if self._masque else h
+
     def fermer(self):
         self.dismiss()
 
@@ -195,12 +230,18 @@ class _Plein(ModalView):
 
 
 # ============================================================================ photo
-class ApercuImage(_Plein):
-    """Visionneuse : on REGARDE (zoom, glisser pour la photo suivante, partager, corbeille).
+class ApercuImage(HabillagePhoto, _Plein):
+    """Visionneuse : on REGARDE (zoom, glisser pour la photo suivante, partager, supprimer).
     Les outils de modification n'apparaissent que si on touche « Modifier »."""
+
+    TOUCHER_MASQUE = GARDER_PLACE = True
+
+    def _peut_masquer(self):
+        return not self._mode_rognage and not self._mode_edition
 
     def __init__(self, chemin, on_modifie=None, liste=None, index=0, on_supprime=None, **kw):
         super().__init__(Path(chemin).name, **kw)
+        self._habiller()
         self.liste = [str(c) for c in liste] if liste else [str(chemin)]
         self.i = max(0, min(int(index), len(self.liste) - 1))
         self.chemin, self.on_modifie, self.on_supprime = self.liste[self.i], on_modifie, on_supprime
@@ -210,7 +251,7 @@ class ApercuImage(_Plein):
         self.modifie = False
         self._mode_rognage = False
         self._anim = FF.extension(self.chemin) in ("gif", "apng")
-        self.cadre = StencilView()
+        self.cadre = StencilView(pos_hint={"x": 0, "y": 0})
         self.zone.add_widget(self.cadre)
         self.scatter = Scatter(do_rotation=False, scale_min=0.4, scale_max=12, auto_bring_to_front=False,
                                size_hint=(None, None))
@@ -218,7 +259,7 @@ class ApercuImage(_Plein):
         self.image.fit_mode = "contain"          # Kivy >= 2.2 ; les anciennes versions utilisent allow_stretch
         self.scatter.add_widget(self.image)
         self.cadre.add_widget(self.scatter)
-        self.rognage = _Rognage(size_hint=(1, 1))
+        self.rognage = _Rognage(size_hint=(1, 1), pos_hint={"x": 0, "y": 0})
         self.zone.add_widget(self.rognage)
         self.rognage.opacity = 0
         self.rognage.disabled = True
@@ -229,16 +270,13 @@ class ApercuImage(_Plein):
         self.info.text = "Chargement…"
         threading.Thread(target=self._charger, args=(self._gen, self.chemin), daemon=True).start()
 
-    def _titre(self):
-        n = len(self.liste)
-        self.lbl_titre.text = Path(self.chemin).name + (f"   ({self.i + 1}/{n})" if n > 1 else "")
-
     def _sur_zoom(self, *_):
         self.scatter.do_translation = self.scatter.scale > 1.05     # image fixe tant qu'elle n'est pas agrandie
 
     # ---- barre
     def _construire_barre(self):
         self.barre.clear_widgets()
+        self.barre.padding, self.barre.spacing = [dp(8), dp(6)], dp(6)
         if self._mode_rognage:
             self.bouton("Annuler", self._fin_rognage)
             self.bouton("Appliquer", lambda: self._fin_rognage(True), variante="primaire")
@@ -250,9 +288,7 @@ class ApercuImage(_Plein):
                 self.bouton("Enregistrer", self._enregistrer, variante="primaire")
             self.bouton("Terminé", self._quitter_edition)
             return
-        self.bouton("Partager", self._partager)
-        self.bouton("Modifier", self._entrer_edition)
-        self.bouton("Corbeille", self._corbeille)
+        self._barre_actions()
 
     def _entrer_edition(self):
         self._mode_edition = True
@@ -272,10 +308,23 @@ class ApercuImage(_Plein):
             ok, msg = False, str(e)
         self.info.text = msg
 
-    def _corbeille(self):
-        import corbeille
+    def _demander_suppression(self):
+        box = BoxLayout(orientation="vertical", padding=dp(14), spacing=dp(12))
+        box.add_widget(Texte(text=Path(self.chemin).name + "\nImpossible à annuler.", halign="center"))
+        rang = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(8))
+        pop = Popup(title="Supprimer définitivement ?", content=box, size_hint=(0.88, None), height=dp(220))
+        non, oui = BoutonPro(text="Annuler"), BoutonPro(text="Supprimer", variante="danger")
+        non.bind(on_release=lambda *_: pop.dismiss())
+        oui.bind(on_release=lambda *_: (pop.dismiss(), self._supprimer()))
+        rang.add_widget(non)
+        rang.add_widget(oui)
+        box.add_widget(rang)
+        pop.open()
+
+    def _supprimer(self):
+        import suppression
         ancien = self.chemin
-        ok, msg = corbeille.mettre(ancien)
+        ok, msg = suppression.supprimer(ancien)
         if not ok:
             self.info.text = msg
             return
@@ -470,7 +519,6 @@ class ApercuImage(_Plein):
         self.complet = self.affiche = None
         self.image.texture = None
         super().fermer()
-        gc.collect()
 
     def _enregistrer(self):
         try:
@@ -908,16 +956,16 @@ class ApercuVideo(_Plein):
             Clock.schedule_once(lambda *_: self.dismiss(), 0.4)       # on revient ici en quittant la vidéo
             return
         except Exception as e:
-            self._raison = str(e)[:160]
+            print("Lecteur vidéo interne indisponible :", e)     # normal dans Pydroid
         self._repli()
+        self._externe()
 
     def _repli(self):
         self.zone.clear_widgets()
         centre = BoxLayout(orientation="vertical", padding=dp(24), spacing=dp(14))
         centre.add_widget(Widget())
         centre.add_widget(Icone("video", T.ACCENT, 84, size_hint_y=None, height=dp(110)))
-        centre.add_widget(Texte(text="La lecture se fait avec le lecteur de votre téléphone."
-                                     + (f"\n({getattr(self, '_raison', '')})" if getattr(self, "_raison", "") else ""),
+        centre.add_widget(Texte(text="La lecture se fait avec le lecteur de votre téléphone.",
                                 halign="center", color=T.MUTED))
         b = BoutonPro(text="Lire la vidéo", variante="primaire", size_hint_y=None, height=dp(46))
         b.bind(on_release=lambda *_: self._externe())
@@ -952,7 +1000,8 @@ def _rendre_pdf_android(chemin, page, largeur=1100):
         p = rend.openPage(max(0, min(page, n - 1)))
         h = int(largeur * p.getHeight() / max(p.getWidth(), 1))
         bmp = Bitmap.createBitmap(largeur, h, Config.ARGB_8888)
-        bmp.eraseColor(-1)                                    # blanc opaque (0xFFFFFFFF en entier signé)
+        # eraseColor(-1) est pris par pyjnius pour eraseColor(long) : « Invalid ID: 63 »
+        autoclass("android.graphics.Canvas")(bmp).drawARGB(255, 255, 255, 255)
         p.render(bmp, None, None, 1)                          # RENDER_MODE_FOR_DISPLAY
         p.close()
         flux = Flux()
@@ -972,17 +1021,27 @@ def _rendre_pdf_android(chemin, page, largeur=1100):
 _POLICE_MONO = Path(__file__).parent / "assets" / "fonts" / "DejaVuSansMono.ttf"
 
 
-class ApercuDocument(_Plein):
+class ApercuDocument(StylesDocument, OutilsDocument, _Plein):
     """Lecteur de documents : texte, code (police fixe + numéros de ligne), HTML (texte ou code), XML / JSON mis en
     forme, tableaux CSV, archives, PDF (page par page), Word / Excel / PowerPoint / OpenDocument / EPUB (texte)."""
 
-    LIGNES = 400
+    TOUCHER_MASQUE = True
+
+    def _peut_masquer(self):
+        return bool(self.r) and self.r["genre"] != "binaire"
+
+    LIGNES = 150
+    FONDS = (((0.02, 0.015, 0.04, 1), (0.95, 0.94, 0.98, 1)),     # sombre
+             ((0.97, 0.92, 0.78, 1), (0.10, 0.09, 0.07, 1)),      # sépia
+             ((1, 1, 1, 1), (0.08, 0.08, 0.10, 1)))               # blanc
+    fond = 0
 
     def __init__(self, chemin, **kw):
         super().__init__(Path(chemin).name, **kw)
         self.chemin, self.page, self.nb, self.taille_police = str(chemin), 0, 1, 12.5
         self.r, self.html_code, self.sv = None, False, None
         self.info.text = "Chargement…"
+        self._installer_outils()
         threading.Thread(target=self._lire, daemon=True).start()
 
     def _lire(self):
@@ -1013,6 +1072,7 @@ class ApercuDocument(_Plein):
         self.barre.clear_widgets()
         self.bouton("A−", lambda: self._police(-1.5))
         self.bouton("A+", lambda: self._police(1.5))
+        self.bouton("Fond", self._changer_fond)
         if self.r["genre"] == "html":
             self.b_html = self.bouton("Voir le code", self._basculer_html)
         if len(self._lignes) > self.LIGNES and not (self.r["genre"] == "html" and not self.html_code):
@@ -1036,52 +1096,42 @@ class ApercuDocument(_Plein):
         self._afficher_page()
 
     def _afficher_page(self):
+        if self._afficher_style():
+            return
         r, genre = self.r, self.r["genre"]
         lisible = genre == "html" and not self.html_code
-        police = None if (genre in ("texte",) or lisible) else (str(_POLICE_MONO) if _POLICE_MONO.exists() else None)
-        if lisible:
-            lignes = r["texte_lisible"].split("\n")
-        else:
-            lignes = self._lignes
-        debut = 0 if lisible else self.page * self.LIGNES
-        morceau = lignes if lisible else lignes[debut:debut + self.LIGNES]
+        police = str(_POLICE_MONO) if genre != "texte" and not lisible and _POLICE_MONO.exists() else None
+        lignes = r["texte_lisible"].split("\n") if lisible else self._lignes
+        nb = max(1, -(-len(lignes) // self.LIGNES))
+        self.page = min(self.page, nb - 1)
+        morceau = lignes[self.page * self.LIGNES:(self.page + 1) * self.LIGNES]
         self.zone.clear_widgets()
-        enroule = genre in ("texte",) or lisible
-        sv = ScrollView(do_scroll_x=not enroule, bar_width=dp(4))
-        rang = BoxLayout(size_hint=(None if not enroule else 1, None))
+        fond, encre = self.FONDS[self.fond]
+        sv = ScrollView(do_scroll_x=False, bar_width=dp(4), pos_hint={"x": 0, "y": 0})
         kw = {"font_name": police} if police else {}
-        corps = Label(text="\n".join(morceau), font_size=f"{self.taille_police}sp", color=T.TEXT, halign="left",
-                      valign="top", size_hint=(1 if enroule else None, None), padding=(dp(8), dp(6)), **kw)
-        if enroule:
-            corps.bind(width=lambda w, v: setattr(w, "text_size", (v - dp(16), None)))
-        else:
-            corps.text_size = (None, None)
-        corps.bind(texture_size=lambda w, s: self._ajuster(rang, w, s, enroule))
-        if not enroule and genre in ("code", "html", "tableau"):
-            gouttiere = Label(text="\n".join(str(debut + i + 1) for i in range(len(morceau))),
-                              font_size=f"{self.taille_police}sp", color=T.MUTED, halign="right", valign="top",
-                              size_hint=(None, None), padding=(dp(6), dp(6)), **kw)
-            gouttiere.bind(texture_size=lambda w, s: setattr(w, "size", (s[0] + dp(4), s[1])))
-            rang.add_widget(gouttiere)
-        rang.add_widget(corps)
-        sv.add_widget(rang)
+        corps = Label(text="\n".join(morceau), font_size=f"{self.taille_police}sp", color=encre, halign="left",
+                      valign="top", size_hint=(1, None), padding=(dp(12), dp(10)), **kw)
+        with sv.canvas.before:
+            Color(*fond)
+            rect = Rectangle()
+        sv.bind(pos=lambda w, v: setattr(rect, "pos", v), size=lambda w, v: setattr(rect, "size", v))
+        corps.bind(width=lambda w, v: setattr(w, "text_size", (v - dp(24), None)),
+                   texture_size=lambda w, v: setattr(w, "height", v[1]))
+        sv.add_widget(corps)
         self.zone.add_widget(sv)
         self.sv = sv
-        nb = max(1, -(-len(lignes) // self.LIGNES))
         taille = os.path.getsize(self.chemin) if os.path.exists(self.chemin) else 0
         self.info.text = (f"{FF.extension(self.chemin).upper() or 'Texte'}  •  {FF.taille_lisible(taille)}  •  "
-                          f"{len(lignes)} ligne(s)" + (f"  •  page {self.page + 1}/{nb}" if nb > 1 and not lisible else ""))
+                          f"page {self.page + 1}/{nb}")
+        self.position.value = 100 * self.page / nb
 
-    @staticmethod
-    def _ajuster(rang, corps, s, enroule):
-        corps.height = s[1] + dp(12)
-        rang.height = corps.height
-        if not enroule:
-            corps.width = s[0] + dp(16)
-            rang.width = corps.width + sum(c.width for c in rang.children if c is not corps)
+    def _changer_fond(self):
+        self.fond = (self.fond + 1) % len(self.FONDS)
+        self._afficher_page()
 
     # ---- PDF
     def _mode_pdf(self):
+        return self._pdf_continu()
         self.zone.clear_widgets()
         self.vue = KImage(allow_stretch=True, keep_ratio=True, size_hint=(None, None))
         self.vue.fit_mode = "contain"
@@ -1120,11 +1170,12 @@ class ApercuDocument(_Plein):
         self.vue.texture = _texture(im)
         self._ajuster_pdf()
         self.info.text = f"PDF  •  page {self.page + 1} / {n}"
+        self.position.value = 100 * self.page / max(n - 1, 1)
 
     # ---- repli
     def _repli(self, message):
         self.zone.clear_widgets()
-        self.zone.add_widget(Texte(text=message, halign="center", color=T.MUTED))
+        self.zone.add_widget(Texte(text=message, halign="center", color=T.MUTED, pos_hint={"x": 0, "y": 0}))
         self.barre.clear_widgets()
         self.bouton("Ouvrir avec une application", self._externe, variante="primaire")
         self.info.text = ""

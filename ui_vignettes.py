@@ -4,6 +4,7 @@
 • appui court : ouvre le fichier en grand ; croix : retire de la liste ;
 • appui long puis glisser : déplace la vignette à une autre position (l'ordre est celui du PDF final).
 """
+import hashlib
 import os
 import queue
 import threading
@@ -22,6 +23,7 @@ from kivy.uix.scrollview import ScrollView
 from kivy.uix.widget import Widget
 
 import formats_fichiers as FF
+from parametres_omnimath import dossier_donnees
 from ui_pro import Icone, T, surface
 
 ECART = dp(8)
@@ -64,6 +66,27 @@ def _image_vignette(chemin):
         return None
 
 
+def _fichier_vignette(chemin):
+    """Vignette gardée sur le téléphone (None si le fichier a disparu)."""
+    try:
+        cle = hashlib.md5(f"{chemin}|{os.path.getmtime(chemin)}".encode("utf-8", "surrogateescape")).hexdigest()
+    except OSError:
+        return None
+    dossier = Path(dossier_donnees()) / "vignettes"
+    dossier.mkdir(parents=True, exist_ok=True)
+    return dossier / (cle + ".jpg")
+
+
+def _nettoyer_vignettes(maximum=2000):
+    """Efface les vignettes les plus anciennes au-delà du maximum."""
+    try:
+        fichiers = sorted((Path(dossier_donnees()) / "vignettes").glob("*.jpg"), key=os.path.getmtime)
+        for f in fichiers[:-maximum]:
+            f.unlink()
+    except OSError:
+        pass
+
+
 class _Rond(Widget):
     """Pastille sombre arrondie (numéro de page, croix) dessinée AU-DESSUS de la vignette."""
 
@@ -103,6 +126,7 @@ class _Fabrique:
                 self.fil.start()
 
     def _boucle(self):
+        _nettoyer_vignettes()
         while True:
             try:
                 chemin, rappel, jeton = self.file.get(timeout=15)
@@ -112,11 +136,17 @@ class _Fabrique:
                 continue
             donnees = None
             try:
-                im = _image_vignette(chemin)
-                if im is not None:
-                    tampon = BytesIO()
-                    im.save(tampon, "JPEG", quality=82)
-                    donnees = tampon.getvalue()
+                gardee = _fichier_vignette(chemin)
+                if gardee is not None and gardee.is_file():
+                    donnees = gardee.read_bytes()
+                else:
+                    im = _image_vignette(chemin)
+                    if im is not None:
+                        tampon = BytesIO()
+                        im.save(tampon, "JPEG", quality=82)
+                        donnees = tampon.getvalue()
+                        if gardee is not None:
+                            gardee.write_bytes(donnees)
             except Exception:
                 donnees = None
             if jeton is not None and jeton.get("annule"):

@@ -11,6 +11,7 @@ try:
 except ImportError:
     pass
 import PIL
+import gc
 import threading
 from PIL import Image, ImageOps
 from io import BytesIO
@@ -31,7 +32,6 @@ from kivy.uix.gridlayout import GridLayout
 from kivy.uix.image import Image as KivyImage
 from kivy.uix.label import Label
 from kivy.uix.modalview import ModalView
-from kivy.uix.widget import Widget
 from kivy.uix.scatter import Scatter
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.stencilview import StencilView
@@ -40,11 +40,11 @@ from moteur_korastudio import (
     COULEURS_RAPIDES, DEFAULT_CONFIG, EXT_IMAGES, EXT_MEDIA, FILTRES,scanner_document_parfait, photos_scannees_vers_pdf, FONDS_MODES, FORMATS_20,
     FORMATS_AUDIO, FORMATS_VIDEO, FREQUENCES, MODELES_PDF, SYMBOLES_MATHS, TAILLES_PRESET,
     charger_config, charger_ou_reparer_image, construire_resultat, convertir_media_hors_ligne,
-    couper_media, decouper_en_morceaux, detecter_format_reel, dimensions_finales, diagnostic_fond, dossier_temp,
-    definir_fond_utilisateur, duree_media, enregistrer_log, encoder_image, exporter_pdf_notes,
+    couper_media, decouper_en_morceaux, detecter_format_reel, dimensions_finales, dossier_temp,
+    duree_media, enregistrer_log, encoder_image, exporter_pdf_notes,
     extraire_images_video, ffmpeg_disponible, fmt_octets, fmt_temps, generer_signature, hex_vers_rgb,
-    infos_fichier, lire_log, lire_signature, nom_final, nettoyer_temp, parse_temps, photos_vers_pdf,
-    preparer_assets, reparer_image, retirer_fond_utilisateur, sauvegarder_config, sur_damier,
+    infos_fichier, lire_log, nom_final, nettoyer_temp, parse_temps, photos_vers_pdf,
+    preparer_assets, reparer_image, sauvegarder_config, sur_damier,
     traiter_image, vider_log, creer_collage, generer_pack_icones, images_vers_anime,
 )
 from maths_manuscrit import trouver_police
@@ -63,7 +63,7 @@ from parametres_omnimath import (
 )
 
 from ui_pro import (T, appliquer_theme, police_pour, Popup, Texte, Carte, CarteRepliable, BoutonPro, BoutonIcone,
-                    Tuile, LigneMenu, OngletNav, Icone, Barre, champ, liste, ligne, ligne_switch, curseur_reglable,
+                    Tuile, LigneMenu, Icone, Barre, champ, liste, ligne, ligne_switch, curseur_reglable,
                     surface, icone)
 from ui_selecteur import SelecteurPopup
 import accords_korastudio
@@ -108,7 +108,7 @@ ASTUCES = {
         "L'aperçu en direct montre le résultat : essayez les filtres sans rien enregistrer.",
         "Touchez « Plein écran / zoom » pour inspecter chaque détail avant de convertir.",
         "Supprimer le fond fonctionne mieux sur un fond uni : réglez la tolérance.",
-        "Chaque fichier créé porte _korastudio et une signature interne vérifiable dans Outils.",
+        "Chaque fichier créé porte _korastudio dans son nom.",
         "Par défaut, une copie est créée : l'original reste intact.",
     ],
     "media": [
@@ -139,7 +139,6 @@ ASTUCES = {
         "Votre signature est gardée sur le téléphone : dessinez-la une fois, réutilisez-la partout.",
     ],
     "reglages": [
-        "Réglez l'opacité du fond pour mieux lire les textes.",
         "Tout reste sur votre téléphone : aucune photo n'est envoyée sur Internet.",
         "Le dossier d'export s'applique aux photos, audio, vidéo et PDF.",
     ],
@@ -148,12 +147,9 @@ ASTUCES = {
 PRESETS = {
     "Icône Play Store 512": dict(format_cible="PNG", taille_preset="512x512", garder_ratio=False, fond_transparence="RGBA"),
     "Photo d'identité": dict(format_cible="JPG", taille_preset="413x531", garder_ratio=False, fond_transparence="Blanc"),
-    "Statut WhatsApp": dict(format_cible="JPG", taille_preset="1080x1920", garder_ratio=True, taille_cible_ko="600"),
-    "Post carré 1080": dict(format_cible="JPG", taille_preset="1080x1080", garder_ratio=True),
     "Autocollant (fond supprimé)": dict(format_cible="PNG", taille_preset="512x512", garder_ratio=True, fond_mode="Supprimer le fond"),
     "Photo sur fond blanc": dict(format_cible="JPG", fond_mode="Fond de couleur", fond_couleur="#FFFFFF"),
     "Léger (< 200 Ko)": dict(format_cible="JPG", taille_preset="1920x1080", garder_ratio=True, taille_cible_ko="200"),
-    "Document net": dict(format_cible="JPG", filtre="Document", taille_cible_ko="400"),
 }
 
 
@@ -418,52 +414,6 @@ class CadrageCoins(FloatLayout):
         return super().on_touch_up(touch)
 
 
-class ZoneSignature(Widget):
-    """Zone blanche où l'on dessine sa signature au doigt."""
-
-    def __init__(self, **kw):
-        super().__init__(**kw)
-        self.traits = []
-        with self.canvas.before:
-            Color(1, 1, 1, 1)
-            self._fond = RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(10)])
-        self.bind(pos=self._maj, size=self._maj)
-
-    def _maj(self, *_):
-        self._fond.pos, self._fond.size = self.pos, self.size
-
-    def on_touch_down(self, touch):
-        if not self.collide_point(*touch.pos):
-            return False
-        touch.grab(self)
-        with self.canvas:
-            Color(0.06, 0.10, 0.38, 1)
-            touch.ud["ligne"] = Line(points=[touch.x, touch.y], width=dp(2.2))
-        self.traits.append([(touch.x, touch.y)])
-        return True
-
-    def on_touch_move(self, touch):
-        if touch.grab_current is self and "ligne" in touch.ud:
-            touch.ud["ligne"].points += [touch.x, touch.y]
-            self.traits[-1].append((touch.x, touch.y))
-            return True
-        return False
-
-    def on_touch_up(self, touch):
-        if touch.grab_current is self:
-            touch.ungrab(self)
-            return True
-        return False
-
-    def effacer(self):
-        self.canvas.clear()
-        self.traits = []
-
-    def traits_normalises(self):
-        w, h = max(1, self.width), max(1, self.height)
-        return [[((x - self.x) / w, (y - self.y) / h) for x, y in t] for t in self.traits]
-
-
 class NomPopup(Popup):
     """Demande le nom du fichier ; « _korastudio » est toujours ajouté."""
 
@@ -533,7 +483,7 @@ class KoraStudioApp(App):
         self._info_maj = None         # mise à jour disponible (dict) ou None
         self._qr_texture = None
         self._dossier_admin = None
-        self.onglet = "scanner"
+        self.onglet = "biblio"
         self._occupe = False
         self._miniatures = {}
         self._ev_apercu = None
@@ -544,7 +494,7 @@ class KoraStudioApp(App):
         self._poids_cache = {}
         self._calc_en_cours = set()
         self._dernier_dossier = None
-        self.bg_path, self.logo_path = preparer_assets()
+        self.logo_path = preparer_assets()
 
         Window.bind(on_keyboard=self._touche)
         return self._construire_racine()
@@ -563,9 +513,17 @@ class KoraStudioApp(App):
         EcranAccords(str(dossier_donnees()), OMNIMATH_META["version"], consultation=True).open()
 
     def _demarrer_services(self):
+        # Les nettoyages complets de la mémoire figeaient l'écran (jusqu'à 7 s) : on met de côté
+        # les objets du démarrage et on rend ces nettoyages beaucoup plus rares.
+        gc.freeze()
+        seuils = gc.get_threshold()
+        gc.set_threshold(max(seuils[0], 5000), 10, 1000)
         if self.params_app.get("nettoyage_fichiers_temp"):
             nettoyer_temp()
         self._demander_permissions()
+        self.ecran_biblio.autorise = True          # les accords sont acceptés : on peut lire les fichiers
+        self.ecran_biblio._afficher()
+        self.ecran_biblio.a_l_ouverture()
         Clock.schedule_once(lambda dt: LECTEUR.demarrer(), 1.0)   # retrouve une musique déjà en cours dans le service
         self._ev_astuce = Clock.schedule_interval(lambda dt: self._astuce_suivante(), 14)
         if self.params_app.get("mise_a_jour_auto", True):
@@ -577,6 +535,13 @@ class KoraStudioApp(App):
                 _bg(_c.envoyer_file, lambda _r: None, lambda _e: None)
         except Exception:
             pass
+
+    def on_resume(self):
+        # retour d'Android (autorisation accordée, photo prise ailleurs...) : on cherche les nouveaux fichiers
+        biblio = getattr(self, "ecran_biblio", None)
+        if biblio is not None and biblio.autorise and self.onglet == "biblio":
+            biblio._scan_date = 0
+            biblio.a_l_ouverture()
 
     def on_stop(self):
         try:
@@ -614,10 +579,10 @@ class KoraStudioApp(App):
                 return True
             if self.onglet == "classeur":
                 lecture_voix.arreter()
-                self._changer_onglet("scanner")
+                self._changer_onglet("biblio")
                 return True
-            if self.onglet != "scanner":
-                self._changer_onglet("scanner")
+            if self.onglet != "biblio":
+                self._changer_onglet("biblio")
                 return True
         return False
 
@@ -625,18 +590,10 @@ class KoraStudioApp(App):
         self._lbls_partage = []
         racine = BoxLayout(orientation="vertical")
 
-        # ---- fond : peint sur la racine, centré et rogné (« cover »), opacité réglable
-        self._tex_fond = None
-        if self.bg_path:
-            try:
-                self._tex_fond = CoreImage(self.bg_path).texture
-            except Exception:
-                self._tex_fond = None
+        # ---- fond uni
         with racine.canvas.before:
             self._col_base = Color(*self._couleur_base())
             self._rect_base = Rectangle(pos=racine.pos, size=racine.size)
-            self._col_art = Color(1, 1, 1, self._opacite_fond())
-            self._rect_art = Rectangle(texture=self._tex_fond, pos=racine.pos, size=racine.size)
         racine.bind(pos=self._maj_fond, size=self._maj_fond)
         self._racine = racine
 
@@ -667,6 +624,8 @@ class KoraStudioApp(App):
             lbl.bind(size=lambda w, s: setattr(w, "text_size", s))
             bloc.add_widget(lbl)
         header.add_widget(bloc)
+        self.b_accueil = BoutonIcone("grille", lambda *_: self._accueil(), pos_hint={"center_y": 0.5})
+        header.add_widget(self.b_accueil)
         header.add_widget(BoutonIcone("reglages", lambda *_: self._changer_onglet("reglages"),
                                       pos_hint={"center_y": 0.5}))
         racine.add_widget(header)
@@ -686,10 +645,11 @@ class KoraStudioApp(App):
         self.ecran_scanner = self._ecran_scanner()
         self.ecran_pdf = self._ecran_pdf()
         self.ecran_outils = self._ecran_outils()
-        self.ecran_reglages = self._ecran_reglages()
+        self.ecran_reglages = None      # créé à la première visite (démarrage plus rapide)
         self.ecran_classeur = self._ecran_classeur()
-        self.ecran_admin = self._ecran_admin()
+        self.ecran_admin = None         # idem
         self.ecran_biblio = EcranBibliotheque(self)
+        self.ecran_biblio.autorise = accords_korastudio.accords_valides(str(dossier_donnees()))
         racine.add_widget(self.zone_ecran)
 
         # ---- astuce discrète
@@ -701,29 +661,10 @@ class KoraStudioApp(App):
         self.zone_astuce.add_widget(self.bandeau)
         racine.add_widget(self.zone_astuce)
 
-        # ---- navigation du bas
-        nav = BoxLayout(size_hint_y=None, height=dp(62), padding=[dp(4), 0])
-        with nav.canvas.before:
-            Color(*T.BARRE)
-            fond_nav = Rectangle()
-            Color(*T.CONTOUR)
-            trait_nav = Rectangle()
-
-        def maj_nav(w, *_):
-            fond_nav.pos, fond_nav.size = w.pos, w.size
-            trait_nav.pos, trait_nav.size = (w.x, w.top - dp(1)), (w.width, dp(1))
-        nav.bind(pos=maj_nav, size=maj_nav)
+        # plus de barre en bas : toutes les fonctions sont dans le menu principal
         self.nav_btns = {}
-        for cle, txt, ic in (("scanner", "Scanner", "scan"), ("photo", "Photos", "image"),
-                             ("media", "Média", "media"), ("biblio", "Fichiers", "dossier"),
-                             ("pdf", "Notes", "note"), ("outils", "Plus", "grille")):
-            b = OngletNav(txt, ic)
-            b.bind(on_release=lambda _b, k=cle: self._changer_onglet(k))
-            self.nav_btns[cle] = b
-            nav.add_widget(b)
         self.mini_lecteur = MiniLecteur()
         racine.add_widget(self.mini_lecteur)
-        racine.add_widget(nav)
 
         self._changer_onglet(self.onglet)
         self._maj_infos_visu()
@@ -738,39 +679,9 @@ class KoraStudioApp(App):
             return (r / 255, g / 255, b / 255, 1)
         return T.BASE
 
-    def _opacite_fond(self):
-        if self.params_app.get("fond_app_mode") == "couleur" or not self.params_app["afficher_art_fond"]:
-            return 0.0
-        return float(self.params_app["opacite_art_fond"])
-
-    def _recharger_fond(self):
-        """Recharge l'image de fond sans reconstruire l'interface."""
-        self.bg_path, self.logo_path = preparer_assets()
-        try:
-            self._tex_fond = CoreImage(self.bg_path).texture if self.bg_path else None
-        except Exception:
-            self._tex_fond = None
-        self._rect_art.texture = self._tex_fond
-        self._col_base.rgba = self._couleur_base()
-        self._col_art.rgba = (1, 1, 1, self._opacite_fond())
-        self._maj_fond()
-        if hasattr(self, "lbl_diag_fond"):
-            self.lbl_diag_fond.text = diagnostic_fond()
-
     def _maj_fond(self, *_):
         r = self._racine
         self._rect_base.pos, self._rect_base.size = r.pos, r.size
-        tex = self._tex_fond
-        if tex is None:
-            return
-        w, h = r.size
-        tw, th = tex.size
-        if tw <= 0 or th <= 0 or w <= 0 or h <= 0:
-            return
-        s = max(w / tw, h / th)
-        dw, dh = tw * s, th * s
-        self._rect_art.size = (dw, dh)
-        self._rect_art.pos = (r.x + (w - dw) / 2, r.y + (h - dh) / 2)
 
     def _reconstruire(self):
         """Reconstruit toute l'interface (changement de thème, logo...)."""
@@ -790,6 +701,10 @@ class KoraStudioApp(App):
     def _changer_onglet(self, nom):
         self.onglet = nom
         self.zone_ecran.clear_widgets()
+        if nom == "reglages" and self.ecran_reglages is None:
+            self.ecran_reglages = self._ecran_reglages()
+        elif nom == "admin" and self.ecran_admin is None:
+            self.ecran_admin = self._ecran_admin()
         actif = {"reglages": "outils", "admin": "outils", "classeur": "scanner"}.get(nom, nom)
         for k, b in self.nav_btns.items():
             b.activer(k == actif)
@@ -799,12 +714,23 @@ class KoraStudioApp(App):
             "classeur": self.ecran_classeur, "admin": self.ecran_admin, "biblio": self.ecran_biblio}[nom])
         if nom == "classeur":
             self._maj_classeur()
-        if nom == "biblio":
+        self.b_accueil.opacity, self.b_accueil.disabled = (0, True) if nom == "biblio" else (1, False)
+        self.b_accueil.width = 0 if nom == "biblio" else dp(44)
+        if nom == "biblio" and self.ecran_biblio.autorise:
             self.ecran_biblio.a_l_ouverture()
         self._astuce_suivante()
 
+    def _accueil(self):
+        """Retour au menu principal."""
+        lecture_voix.arreter()
+        biblio = self.ecran_biblio
+        biblio.pile = ["accueil"]
+        biblio.filtre = ""
+        self._changer_onglet("biblio")
+        biblio._afficher()
+
     def _astuce_suivante(self):
-        visible = bool(self.params_app.get("afficher_astuces", True))
+        visible = bool(self.params_app.get("afficher_astuces", True)) and self.onglet != "biblio"
         self.zone_astuce.height = dp(48) if visible else 0
         self.zone_astuce.opacity = 1 if visible else 0
         self.zone_astuce.disabled = not visible
@@ -1001,14 +927,6 @@ class KoraStudioApp(App):
         c3.add_widget(ligne("Filtre", self.sp_filtre))
         self.sp_rot = liste(cfg["rotation"], ["0", "90", "180", "270"])
         c3.add_widget(ligne("Rotation", self.sp_rot))
-        c3.add_widget(Texte(text="Luminosité  /  Contraste  /  Netteté  (1.0 = normal)", color=T.MUTED, font_size="12sp"))
-        g = GridLayout(cols=3, spacing=dp(6), size_hint_y=None, height=dp(46))
-        self.ti_lum = champ(cfg["luminosite"], "Lum.", input_filter="float")
-        self.ti_con = champ(cfg["contraste"], "Contr.", input_filter="float")
-        self.ti_net = champ(cfg["nettete"], "Nett.", input_filter="float")
-        for w in (self.ti_lum, self.ti_con, self.ti_net):
-            g.add_widget(w)
-        c3.add_widget(g)
         self.ti_bord = champ(cfg["bordure_px"], "0", input_filter="int")
         c3.add_widget(ligne("Bordure (px)", self.ti_bord))
         self.ti_filigrane = champ(cfg["filigrane"], "ex : © Mon nom")
@@ -1037,18 +955,6 @@ class KoraStudioApp(App):
         c3.add_widget(r)
         box.add_widget(c3)
 
-        # --- recadrage
-        c4 = CarteRepliable("Recadrage (% par bord)", icone_nom="cadrer")
-        g = GridLayout(cols=4, spacing=dp(6), size_hint_y=None, height=dp(46))
-        self.ti_crop_l = champ(cfg["crop_gauche"], "Gauche", input_filter="float")
-        self.ti_crop_t = champ(cfg["crop_haut"], "Haut", input_filter="float")
-        self.ti_crop_r = champ(cfg["crop_droite"], "Droite", input_filter="float")
-        self.ti_crop_b = champ(cfg["crop_bas"], "Bas", input_filter="float")
-        for w in (self.ti_crop_l, self.ti_crop_t, self.ti_crop_r, self.ti_crop_b):
-            g.add_widget(w)
-        c4.add_widget(g)
-        box.add_widget(c4)
-
         # --- actions : Convertir et Réparer sont deux boutons distincts
         c5 = Carte("Terminer", icone_nom="coche")
         c5.add_widget(Texte(text="Convertir : applique le format, la taille, le fond et les retouches choisis.",
@@ -1076,8 +982,8 @@ class KoraStudioApp(App):
 
         for w in (self.sp_fmt, self.sp_size, self.sp_filtre, self.sp_rot, self.sp_fond, self.sp_fond_mode, self.sp_zone):
             w.bind(text=lambda *_: self._planifier_apercu())
-        for w in (self.ti_size_custom, self.ti_lum, self.ti_con, self.ti_net, self.ti_bord, self.ti_filigrane,
-                  self.ti_crop_l, self.ti_crop_t, self.ti_crop_r, self.ti_crop_b, self.ti_fond_couleur, self.ti_cible_ko,
+        for w in (self.ti_size_custom, self.ti_bord, self.ti_filigrane,
+                  self.ti_fond_couleur, self.ti_cible_ko,
                   self.ti_zx, self.ti_zy, self.ti_zl, self.ti_zh):
             w.bind(text=lambda *_: self._planifier_apercu())
         for w in (self.sw_gris, self.sw_mh, self.sw_mv, self.sw_ratio, self.sw_rogner):
@@ -1096,14 +1002,11 @@ class KoraStudioApp(App):
         self.sp_fond_mode.text, self.ti_fond_couleur.text = c["fond_mode"], c["fond_couleur"]
         self.sl_tol.value = _f(c["fond_tolerance"], 40)
         self.sp_filtre.text, self.sp_rot.text, self.sp_fond.text = c["filtre"], c["rotation"], c["fond_transparence"]
-        self.ti_lum.text, self.ti_con.text, self.ti_net.text = c["luminosite"], c["contraste"], c["nettete"]
         self.ti_bord.text, self.ti_filigrane.text = c["bordure_px"], c["filigrane"]
         self.sw_gris.active, self.sw_mh.active, self.sw_mv.active = bool(c["niveau_gris"]), bool(c["miroir_h"]), bool(c["miroir_v"])
         self.sw_exif.active = bool(c["supprimer_exif"])
         self.sw_rogner.active, self.sp_zone.text = bool(c["auto_rogner"]), c["zone_mode"]
         self.ti_zx.text, self.ti_zy.text, self.ti_zl.text, self.ti_zh.text = c["zone_x"], c["zone_y"], c["zone_l"], c["zone_h"]
-        self.ti_crop_l.text, self.ti_crop_t.text = c["crop_gauche"], c["crop_haut"]
-        self.ti_crop_r.text, self.ti_crop_b.text = c["crop_droite"], c["crop_bas"]
 
     def _lire_cfg(self):
         self.cfg.update({
@@ -1119,12 +1022,9 @@ class KoraStudioApp(App):
             "zone_x": self.ti_zx.text.strip() or "30", "zone_y": self.ti_zy.text.strip() or "30",
             "zone_l": self.ti_zl.text.strip() or "40", "zone_h": self.ti_zh.text.strip() or "20",
             "rotation": self.sp_rot.text, "miroir_h": bool(self.sw_mh.active), "miroir_v": bool(self.sw_mv.active),
-            "luminosite": self.ti_lum.text.strip() or "1.0", "contraste": self.ti_con.text.strip() or "1.0",
-            "nettete": self.ti_net.text.strip() or "1.0", "niveau_gris": bool(self.sw_gris.active),
+            "niveau_gris": bool(self.sw_gris.active),
             "bordure_px": self.ti_bord.text.strip() or "0", "filtre": self.sp_filtre.text,
             "filigrane": self.ti_filigrane.text.strip(),
-            "crop_gauche": self.ti_crop_l.text.strip() or "0", "crop_haut": self.ti_crop_t.text.strip() or "0",
-            "crop_droite": self.ti_crop_r.text.strip() or "0", "crop_bas": self.ti_crop_b.text.strip() or "0",
             "format_audio_cible": self.sp_aud.text, "format_video_cible": self.sp_vid.text,
             "cut_debut": self.ti_cut_debut.text.strip(), "cut_fin": self.ti_cut_fin.text.strip(),
             "cut_precis": bool(self.sw_precis.active), "morceaux_ms": self.ti_morceaux.text.strip(),
@@ -1320,6 +1220,33 @@ class KoraStudioApp(App):
         self._poids_cache[cle] = out
         self._maj_infos_visu()
 
+    def _vue_resultat(self, chemin, im, cfg):
+        """Aperçu du résultat calculé hors du fil principal ; l'image d'origine reste affichée en attendant."""
+        vues = self.__dict__.setdefault("_vues", {})
+        en_cours = self.__dict__.setdefault("_vues_en_cours", set())
+        cle = (chemin, id(im), repr(sorted(cfg.items())))
+        if cle in vues:
+            return vues[cle]
+        if cle not in en_cours and not en_cours:      # un seul calcul à la fois
+            en_cours.add(cle)
+
+            def calcul():
+                try:
+                    vue = construire_resultat(im, cfg)[0]
+                except Exception:
+                    vue = im
+
+                def fin(*_):
+                    while len(vues) >= 6:
+                        vues.pop(next(iter(vues)))
+                    vues[cle] = vue
+                    en_cours.discard(cle)
+                    self._maj_infos_visu()      # relance avec les réglages du moment
+                Clock.schedule_once(fin)
+
+            threading.Thread(target=calcul, daemon=True).start()
+        return im
+
     def _maj_infos_visu(self):
         if not hasattr(self, "cad_act"):
             return
@@ -1354,7 +1281,7 @@ class KoraStudioApp(App):
             if self.sw_live.active:
                 vue_cfg = dict(cfg)
                 vue_cfg["taille_preset"] = "Original"
-                vue = construire_resultat(im, vue_cfg)[0]
+                vue = self._vue_resultat(chemin, im, vue_cfg)
             self.cad_res.set_texture(self._tex(sur_damier(vue)))
         except Exception as e:
             self.lbl_banniere.text = f"Aperçu indisponible : {e}"
@@ -1404,9 +1331,7 @@ class KoraStudioApp(App):
         lignes = []
         for c in self.fichiers_photo[:30]:
             _im, etat, _t = self._miniature(c)
-            sig = lire_signature(c)
-            lignes.append(f"{Path(c).name} : {detecter_format_reel(c)} ({etat})"
-                          + (f"  [KoraStudio {sig['id']}]" if sig else ""))
+            lignes.append(f"{Path(c).name} : {detecter_format_reel(c)} ({etat})")
         if len(self.fichiers_photo) > 30:
             lignes.append(f"... et {len(self.fichiers_photo) - 30} autre(s)")
         self._message(self.lbl_res_photo, "\n".join(lignes), T.MUTED)
@@ -2391,7 +2316,7 @@ class KoraStudioApp(App):
     # ------------------------------------------------------------ écran Dossiers administratifs
     def _ecran_admin(self):
         sv, box = scroll_box()
-        self._adm = {"recto": None, "verso": None, "photo": None, "doc": None}
+        self._adm = {"recto": None, "verso": None, "photo": None}
         b_ret = BoutonPro(text="Retour", icone_nom="gauche", height=dp(38), variante="texte", size_hint_x=None, width=dp(110))
         b_ret.bind(on_press=lambda *_: self._changer_onglet("outils"))
         box.add_widget(b_ret)
@@ -2450,47 +2375,6 @@ class KoraStudioApp(App):
         c2.add_widget(b_pid)
         box.add_widget(c2)
 
-        c3 = Carte("Signer un document", icone_nom="bouclier")
-        self.lbl_sig = Texte(text="", font_size="12sp")
-        c3.add_widget(self.lbl_sig)
-        r = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
-        b_dess = BoutonPro(text="Dessiner ma signature", height=dp(42), font_size="12sp", bg=T.ACTIVE)
-        b_dess.bind(on_press=self._adm_dessiner)
-        b_eff = BoutonPro(text="Effacer", height=dp(42), font_size="12sp", variante="texte", size_hint_x=0.4)
-        b_eff.bind(on_press=lambda *_: (identite_admin.effacer_signature(), self._maj_lbl_sig()))
-        r.add_widget(b_dess)
-        r.add_widget(b_eff)
-        c3.add_widget(r)
-        self.lbl_doc_sig = Texte(text="Document : aucun (PDF ou photo)", font_size="12sp")
-        c3.add_widget(self.lbl_doc_sig)
-        b_doc = BoutonPro(text="Choisir le document (PDF ou image)", height=dp(42), font_size="12sp")
-        b_doc.bind(on_press=lambda *_: SelecteurPopup("Choisir un document", ["*.pdf"] + EXT_IMAGES, False,
-                                                      lambda s_, d=None: self._adm_doc(s_[0], d), self._dernier_dossier).open())
-        c3.add_widget(b_doc)
-        self.ti_sig_page = champ("1", "page", input_filter="int")
-        c3.add_widget(ligne("Page à signer", self.ti_sig_page))
-        self.lbl_sig_x, self.lbl_sig_y, self.lbl_sig_l = Texte(text="", font_size="12sp"), Texte(text="", font_size="12sp"), Texte(text="", font_size="12sp")
-        self.sl_sig_x = curseur_reglable(min=0, max=95, value=55, step=1)
-        self.sl_sig_y = curseur_reglable(min=0, max=95, value=82, step=1)
-        self.sl_sig_l = curseur_reglable(min=5, max=60, value=28, step=1)
-        for lbl, sl, nom in ((self.lbl_sig_x, self.sl_sig_x, "Position horizontale"), (self.lbl_sig_y, self.sl_sig_y, "Position verticale (du haut)"),
-                             (self.lbl_sig_l, self.sl_sig_l, "Taille de la signature")):
-            sl.bind(value=lambda _w, v, l=lbl, n=nom: setattr(l, "text", f"{n} : {int(v)} %"))
-            lbl.text = f"{nom} : {int(sl.value)} %"
-            c3.add_widget(lbl)
-            c3.add_widget(sl)
-        r = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(6))
-        b_ap = BoutonPro(text="Aperçu", height=dp(44))
-        b_ap.bind(on_press=self._adm_apercu_sig)
-        b_si = BoutonPro(text="Signer et créer", bg=T.OK, height=dp(44))
-        b_si.bind(on_press=self._adm_signer)
-        r.add_widget(b_ap)
-        r.add_widget(b_si)
-        c3.add_widget(r)
-        self.cad_sig = CadreImage(size_hint_y=None, height=dp(0))
-        c3.add_widget(self.cad_sig)
-        box.add_widget(c3)
-
         cg = Carte("")
         self.pb_admin = Barre(max=1, value=0)
         cg.add_widget(self.pb_admin)
@@ -2498,13 +2382,7 @@ class KoraStudioApp(App):
         cg.add_widget(self.lbl_res_admin)
         cg.add_widget(self._barre_partage())
         box.add_widget(cg)
-        self._maj_lbl_sig()
         return sv
-
-    def _maj_lbl_sig(self):
-        self._message(self.lbl_sig, "Signature enregistrée sur ce téléphone." if identite_admin.signature_existe()
-                      else "Aucune signature : dessinez-la une fois, elle sera gardée.",
-                      T.OK if identite_admin.signature_existe() else T.TIP)
 
     def _adm_galerie(self, cle):
         SelecteurPopup("Choisir une photo", EXT_IMAGES, False,
@@ -2533,11 +2411,6 @@ class KoraStudioApp(App):
             Path(self._adm["recto"]).name if self._adm["recto"] else "aucun",
             Path(self._adm["verso"]).name if self._adm["verso"] else "aucun")
         self.lbl_pid.text = "Photo : " + (Path(self._adm["photo"]).name if self._adm["photo"] else "aucune")
-
-    def _adm_doc(self, chemin, dossier=None):
-        self._dernier_dossier = dossier or self._dernier_dossier
-        self._adm["doc"] = chemin
-        self.lbl_doc_sig.text = "Document : " + Path(chemin).name
 
     def _adm_creer_rv(self, *_):
         if not (self._adm["recto"] and self._adm["verso"]):
@@ -2586,90 +2459,13 @@ class KoraStudioApp(App):
 
         self._lancer(travail, fin, self.pb_admin)
 
-    def _adm_dessiner(self, *_):
-        largeur = min(Window.width * 0.9, dp(520))
-        zone = ZoneSignature(size_hint=(None, None), size=(largeur, largeur * 0.4))
-        box = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(8))
-        box.add_widget(Texte(text="Signez avec le doigt dans le cadre blanc.", font_size="12sp", color=T.MUTED))
-        ctr = BoxLayout(size_hint_y=None, height=zone.height)
-        ctr.add_widget(Widget())
-        ctr.add_widget(zone)
-        ctr.add_widget(Widget())
-        box.add_widget(ctr)
-        box.add_widget(Widget())
-        rang = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(6))
-        b_e, b_a, b_v = BoutonPro(text="Effacer", variante="texte"), BoutonPro(text="Annuler"), BoutonPro(text="Valider", bg=T.OK)
-        for b in (b_e, b_a, b_v):
-            rang.add_widget(b)
-        box.add_widget(rang)
-        pop = Popup(title="Ma signature", content=box, size_hint=(0.96, None), height=zone.height + dp(190), auto_dismiss=False)
-        b_e.bind(on_press=lambda *_: zone.effacer())
-        b_a.bind(on_press=lambda *_: pop.dismiss())
-
-        def valider(*_):
-            chemin = identite_admin.enregistrer_signature(zone.traits_normalises())
-            pop.dismiss()
-            self._maj_lbl_sig()
-            if not chemin:
-                self._message(self.lbl_sig, "Le dessin était vide : rien n'a été enregistré.", T.TIP)
-
-        b_v.bind(on_press=valider)
-        pop.open()
-
-    def _params_sig(self):
-        try:
-            page = max(1, int(self.ti_sig_page.text or "1"))
-        except ValueError:
-            page = 1
-        return page, float(self.sl_sig_x.value), float(self.sl_sig_y.value), float(self.sl_sig_l.value)
-
-    def _adm_verif_sig(self):
-        if not self._adm["doc"]:
-            self._message(self.lbl_res_admin, "Choisissez d'abord le document à signer.", T.TIP)
-            return False
-        if not identite_admin.signature_existe():
-            self._message(self.lbl_res_admin, "Dessinez d'abord votre signature.", T.TIP)
-            return False
-        return not self._occupe
-
-    def _adm_apercu_sig(self, *_):
-        if not self._adm_verif_sig():
-            return
-        doc, (page, x, y, w), params = self._adm["doc"], self._params_sig(), dict(self.params_app)
-        self._message(self.lbl_res_admin, "Calcul de l'aperçu…", T.MUTED)
-
-        def travail(progres):
-            progres(0.3)
-            return ("ok", identite_admin.apercu_signature(doc, page, x, y, w, params, dossier_temp()))
-
-        def fin(r):
-            if r[0] == "erreur":
-                self._message(self.lbl_res_admin, f"Aperçu impossible : {r[1]}", T.WARN)
-                return
-            self.pb_admin.value = 1
-            self.cad_sig.height = dp(360)
-            self.cad_sig.set_texture(self._tex(r[1]))
-            self._message(self.lbl_res_admin, "Aperçu ci-dessus. Ajustez la position puis « Signer et créer ».", T.MUTED)
-
-        self._lancer(travail, fin, self.pb_admin)
-
-    def _adm_signer(self, *_):
-        if not self._adm_verif_sig():
-            return
-        doc, (page, x, y, w), params = self._adm["doc"], self._params_sig(), dict(self.params_app)
-        en_pdf = Path(doc).suffix.lower() == ".pdf"
-        self._demander_nom("Nom du document signé", Path(doc).stem + "_signe", ".pdf" if en_pdf else ".jpg", False,
-                           lambda nom: self._lancer_adm(
-                               lambda: identite_admin.signer_document(doc, page, x, y, w, params, nom or None, en_pdf,
-                                                                      dossier_temp()), "Ajout de la signature…"))
-
     # ------------------------------------------------------------ écran Outils
     def _ecran_outils(self):
         sv, box = scroll_box()
         c_app = Carte("", padding=dp(6), spacing=dp(2))
         for ic, titre, detail, cible in (
                 ("dossier", "Mes documents", "Retrouver un scan par son texte", "classeur"),
-                ("bouclier", "Dossiers administratifs", "Pièce d'identité, photo, signature", "admin"),
+                ("bouclier", "Dossiers administratifs", "Pièce et photo d'identité", "admin"),
                 ("reglages", "Réglages", "Apparence, export, compte", "reglages")):
             c_app.add_widget(LigneMenu(ic, titre, detail, lambda _b, k=cible: self._changer_onglet(k)))
         box.add_widget(c_app)
@@ -2775,16 +2571,6 @@ class KoraStudioApp(App):
         c_co.add_widget(self._barre_partage())
         box.add_widget(c_co)
 
-        c_sig = CarteRepliable("Vérifier une signature", icone_nom="bouclier")
-        c_sig.add_widget(Texte(text="Chaque fichier créé par KoraStudio contient une signature interne. "
-                                    "Choisissez un fichier pour vérifier qu'il vient bien de l'application.",
-                               color=T.MUTED, font_size="12sp"))
-        b_sig = BoutonPro(text="Vérifier un fichier")
-        b_sig.bind(on_press=lambda *_: SelecteurPopup("Choisir un fichier", ["*"], False,
-                                                      lambda s_, d=None: self._verifier_signature(s_[0])).open())
-        c_sig.add_widget(b_sig)
-        box.add_widget(c_sig)
-
         c2 = Carte("Historique", icone_nom="horloge")
         b_h = BoutonPro(text="Voir l'historique des conversions")
         b_h.bind(on_press=lambda *_: popup_texte(
@@ -2861,31 +2647,6 @@ class KoraStudioApp(App):
             lambda: creer_collage(images, cols, esp, fond, cell, fmt, qualite, params, nom or None),
             "Création du collage…"))
 
-    def _verifier_signature(self, chemin):
-        sig = lire_signature(chemin)
-        if not sig:
-            texte = (f"{Path(chemin).name}\n\nAucune signature KoraStudio trouvée.\n"
-                     "Le fichier n'a pas été créé par KoraStudio, ou son format ne stocke pas de métadonnées "
-                     "(BMP, PPM, TGA...). Dans ce cas la signature figure dans l'historique.")
-            popup_texte("Signature KoraStudio", texte)
-            return
-        texte = (f"{Path(chemin).name}\n\nSignature {'VALIDE' if sig['valide'] else 'ALTÉRÉE'}\n"
-                 f"Opération : {sig['operation']}\nIdentifiant : {sig['id']}\nDate : {sig['date']}\n\n{sig['signature']}")
-
-        def avec_serveur(j):
-            popup_texte("Signature KoraStudio", texte + "\n\nServeur KoraStudio : " + (
-                "signature enregistrée en ligne." if j.get("enregistree") else
-                "signature non enregistrée en ligne (fichier créé hors connexion ou sans compte)."))
-
-        def sans_serveur(_e=None):
-            popup_texte("Signature KoraStudio", texte)
-        try:                                   # vérification en ligne facultative ; repli sur le résultat local
-            from ecran_compte import client as _cl, en_arriere_plan as _bg
-            _c = _cl(str(dossier_donnees()))
-            _bg(lambda: _c.signature_verifier(sig["signature"]), avec_serveur, sans_serveur)
-        except Exception:
-            sans_serveur()
-
     def _appliquer_preset(self, nom):
         base = {k: DEFAULT_CONFIG[k] for k in ("filtre", "taille_cible_ko", "garder_ratio", "fond_transparence", "fond_mode")}
         base.update(PRESETS[nom])
@@ -2919,7 +2680,7 @@ class KoraStudioApp(App):
         c_cpt = Carte("Compte en ligne", icone_nom="personne")
         _cl = _client_compte(str(dossier_donnees()))
         c_cpt.add_widget(Texte(text=(f"Connecté : {_cl.etat.get('email')}" if _cl.connecte else
-                                     "Sauvegarde des réglages, partage par lien, vérification en ligne des signatures. "
+                                     "Sauvegarde des réglages, partage par lien. "
                                      "L'application reste utilisable sans compte."), font_size="12sp"))
         b_cpt = BoutonPro(text="Mon compte" if _cl.connecte else "Se connecter / créer un compte", height=dp(42))
         b_cpt.bind(on_press=lambda *_: ouvrir_compte())
@@ -2930,29 +2691,9 @@ class KoraStudioApp(App):
         r, sw = ligne_switch("Thème sombre", p["theme_sombre"])
         sw.bind(active=lambda _w, v: self._changer_param("theme_sombre", v, reconstruire=True))
         c_ui.add_widget(r)
-        r, sw = ligne_switch("Afficher l'image de fond", p["afficher_art_fond"])
-        sw.bind(active=lambda _w, v: self._changer_param("afficher_art_fond", v, fond=True))
-        c_ui.add_widget(r)
-        self.lbl_opacite = Texte(text=f"Visibilité du fond : {int(p['opacite_art_fond'] * 100)} %", font_size="13sp")
-        sl = curseur_reglable(min=0.1, max=1.0, step=0.05, value=p["opacite_art_fond"])
-        sl.bind(value=self._changer_opacite)
-        c_ui.add_widget(self.lbl_opacite)
-        c_ui.add_widget(sl)
-        sp_style = liste("Image" if p.get("fond_app_mode") != "couleur" else "Couleur unie", ["Image", "Couleur unie"])
-        sp_style.bind(text=lambda _w, v: self._changer_style_fond(v))
-        c_ui.add_widget(ligne("Style du fond", sp_style))
         self.ti_fond_app = champ(p.get("fond_app_couleur", "#2A1450"), "#2A1450")
         self.ti_fond_app.bind(text=lambda _w, v: self._changer_couleur_fond_app(v))
-        c_ui.add_widget(ligne("Couleur unie", self.ti_fond_app))
-        self.lbl_diag_fond = Texte(text=diagnostic_fond(), color=T.MUTED, font_size="11sp")
-        c_ui.add_widget(self.lbl_diag_fond)
-        b_bg = BoutonPro(text="Choisir une image de fond", height=dp(42))
-        b_bg.bind(on_press=lambda *_: SelecteurPopup("Choisir l'image de fond", EXT_IMAGES, False,
-                                                     lambda s_, d=None: self._choisir_fond(s_[0])).open())
-        c_ui.add_widget(b_bg)
-        b_bg0 = BoutonPro(text="Revenir à l'image d'origine", height=dp(38), variante="texte")
-        b_bg0.bind(on_press=lambda *_: (retirer_fond_utilisateur(), self._recharger_fond()))
-        c_ui.add_widget(b_bg0)
+        c_ui.add_widget(ligne("Couleur du fond", self.ti_fond_app))
         r, sw = ligne_switch("Afficher le logo", p["afficher_logo"])
         sw.bind(active=lambda _w, v: self._changer_param("afficher_logo", v, reconstruire=True))
         c_ui.add_widget(r)
@@ -3008,37 +2749,18 @@ class KoraStudioApp(App):
         return sv
 
     # --- application immédiate des paramètres
-    def _changer_param(self, cle, valeur, reconstruire=False, fond=False):
+    def _changer_param(self, cle, valeur, reconstruire=False):
         self.params_app[cle] = valeur
         self._sauver_params_differe()
-        if fond:
-            self._col_art.rgba = (1, 1, 1, self._opacite_fond())
-            self._col_base.rgba = self._couleur_base()
         if reconstruire:
             self.onglet = "reglages"
             Clock.schedule_once(lambda dt: self._reconstruire(), 0)
 
-    def _changer_style_fond(self, v):
-        self.params_app["fond_app_mode"] = "couleur" if v == "Couleur unie" else "image"
-        self._sauver_params_differe()
-        self._recharger_fond()
-
     def _changer_couleur_fond_app(self, v):
         self.params_app["fond_app_couleur"] = v.strip() or "#2A1450"
+        self.params_app["fond_app_mode"] = "couleur"
         self._sauver_params_differe()
-        self._recharger_fond()
-
-    def _choisir_fond(self, chemin):
-        ok = definir_fond_utilisateur(chemin)
-        self._recharger_fond()
-        if not ok:
-            self.lbl_diag_fond.text = "Image illisible : choisissez un autre fichier."
-
-    def _changer_opacite(self, _w, v):
-        self.params_app["opacite_art_fond"] = round(float(v), 2)
-        self.lbl_opacite.text = f"Visibilité du fond : {int(v * 100)} %"
-        self._col_art.rgba = (1, 1, 1, self._opacite_fond())
-        self._sauver_params_differe()
+        self._col_base.rgba = self._couleur_base()
 
     def _changer_qualite_defaut(self, _w, v):
         self.params_app["qualite_defaut"] = int(v)

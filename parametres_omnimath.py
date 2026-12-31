@@ -34,9 +34,7 @@ PARAMETRES_DEFAUT = {
 
     # Interface
     "theme_sombre": True,
-    "afficher_art_fond": True,
     "afficher_logo": True,
-    "opacite_art_fond": 1.0,
     "afficher_astuces": True,
     "fond_app_mode": "image",          # "image" ou "couleur"
     "fond_app_couleur": "#2A1450",
@@ -48,7 +46,6 @@ PARAMETRES_DEFAUT = {
     "format_audio_defaut": "WAV",
     "format_video_defaut": "MP4",
     "qualite_defaut": 90,
-    "fond_visible_v2": True,
     "mise_a_jour_auto": True,
     "derniere_verif_maj": 0.0,
 }
@@ -100,7 +97,6 @@ def _nettoyer(data):
                 pass
         elif isinstance(defaut, str) and isinstance(val, str):
             propre[cle] = val
-    propre["opacite_art_fond"] = max(0.0, min(1.0, propre["opacite_art_fond"]))
     propre["qualite_defaut"] = max(10, min(100, propre["qualite_defaut"]))
     return propre
 
@@ -115,11 +111,6 @@ def charger_parametres_app():
                 data = loaded
         except Exception:
             pass
-    # Migration douce : les anciennes versions gardent tous leurs réglages,
-    # seul le fond devient plus visible une fois.
-    if data and not data.get("fond_visible_v2"):
-        data["opacite_art_fond"] = 1.0
-        data["fond_visible_v2"] = True
     return _nettoyer(data)
 
 

@@ -5,6 +5,7 @@ from pathlib import Path
 from PIL import Image
 from kivy.core.image import Image as CoreImage
 from kivy.core.text import LabelBase
+from kivy.effects.scroll import ScrollEffect
 from kivy.graphics import Color, Line, Rectangle, RoundedRectangle
 from kivy.metrics import dp
 from kivy.properties import BooleanProperty, NumericProperty
@@ -14,6 +15,7 @@ from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
 from kivy.uix.popup import Popup as _PopupKivy
+from kivy.uix.scrollview import ScrollView
 from kivy.uix.slider import Slider
 from kivy.uix.spinner import Spinner, SpinnerOption
 from kivy.uix.textinput import TextInput
@@ -22,6 +24,17 @@ from kivy.uix.widget import Widget
 import ui_icones
 from maths_manuscrit import police_couvre, trouver_police
 from parametres_omnimath import dossier_donnees
+
+# Aucune liste ne dépasse son début ni sa fin (pas de rebond), dans toute l'application.
+_init_defilement = ScrollView.__init__
+
+
+def _sans_rebond(self, **kw):
+    kw.setdefault("effect_cls", ScrollEffect)
+    _init_defilement(self, **kw)
+
+
+ScrollView.__init__ = _sans_rebond
 
 
 # --------------------------------------------------------------------------- palette
@@ -116,7 +129,7 @@ class Icone(Widget):
     def _maj(self, *_):
         c = self._taille
         self._r.size = (c, c)
-        self._r.pos = (self.center_x - c / 2, self.center_y - c / 2)
+        self._r.pos = ((self.x + self.width / 2) - c / 2, (self.y + self.height / 2) - c / 2)
 
 
 def surface(widget, couleur, rayon=16, contour=True, index=None):
@@ -240,11 +253,14 @@ class BoutonPro(Button):
 
     def _placer(self, *_):
         c = dp(19)
-        if self.text:      # icône + écart + texte forment un groupe centré (le texte est décalé par le padding)
-            x = self.center_x - (c + dp(7) + self.texture_size[0]) / 2
+        # x + largeur / 2 et non center_x : pendant un déplacement, center_x n'est pas encore à jour
+        # et l'icône restait à l'ancienne place (hors du bouton).
+        cx, cy = self.x + self.width / 2, self.y + self.height / 2
+        if self.text:      # icône + écart + texte forment un groupe centré (texture_size inclut le padding)
+            x = cx - self.texture_size[0] / 2
         else:
-            x = self.center_x - c / 2
-        self._r_ic.size, self._r_ic.pos = (c, c), (x, self.center_y - c / 2)
+            x = cx - c / 2
+        self._r_ic.size, self._r_ic.pos = (c, c), (x, cy - c / 2)
 
 
 class Tuile(ButtonBehavior, BoxLayout):
@@ -318,7 +334,7 @@ class BoutonIcone(ButtonBehavior, Widget):
 
     def _maj(self, *_):
         c = dp(19)
-        self._r.size, self._r.pos = (c, c), (self.center_x - c / 2, self.center_y - c / 2)
+        self._r.size, self._r.pos = (c, c), ((self.x + self.width / 2) - c / 2, (self.y + self.height / 2) - c / 2)
 
     def remplacer_icone(self, nom):
         self._r.texture = icone(nom)
@@ -339,7 +355,7 @@ class OngletNav(ButtonBehavior, BoxLayout):
 
         def maj(*_):
             pilule.size = (dp(54), dp(28))
-            pilule.pos = (zone.center_x - dp(27), zone.center_y - dp(14))
+            pilule.pos = ((zone.x + zone.width / 2) - dp(27), (zone.y + zone.height / 2) - dp(14))
         zone.bind(pos=maj, size=maj)
         self._icone = Icone(icone_nom, T.MUTED, 21)
         zone.add_widget(self._icone)
@@ -485,7 +501,7 @@ class _Liste(Spinner):
 
         def maj(*_):
             chevron.size = (dp(18), dp(18))
-            chevron.pos = (self.right - dp(32), self.center_y - dp(9))
+            chevron.pos = (self.x + self.width - dp(32), (self.y + self.height / 2) - dp(9))
             self.text_size = (self.width, None)
         self.bind(pos=maj, size=maj)
         _police_auto(self)
@@ -535,8 +551,8 @@ class Interrupteur(ButtonBehavior, Widget):
         self._c_bouton.rgba = BLANC if self.active else T.MUTED
         self._piste.pos, self._piste.size = self.pos, self.size
         d = dp(20)
-        x = self.right - d - dp(4) if self.active else self.x + dp(4)
-        self._bouton.pos, self._bouton.size = (x, self.center_y - d / 2), (d, d)
+        x = self.x + self.width - d - dp(4) if self.active else self.x + dp(4)
+        self._bouton.pos, self._bouton.size = (x, (self.y + self.height / 2) - d / 2), (d, d)
 
 
 def ligne_switch(libelle, actif):
@@ -577,7 +593,7 @@ def curseur_reglable(**kw):
         piste = RoundedRectangle(radius=[dp(2)])
 
     def maj(*_):
-        piste.pos = (s.x + s.padding, s.center_y - dp(2))
+        piste.pos = (s.x + s.padding, (s.y + s.height / 2) - dp(2))
         piste.size = (max(0, s.width - 2 * s.padding), dp(4))
     s.bind(pos=maj, size=maj)
     return s

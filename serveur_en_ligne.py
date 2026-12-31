@@ -151,9 +151,6 @@ class ClientKora:
     def signature_enregistrer(self, signature):
         return self._req("POST", "/api/signature/enregistrer", json={"signature": signature})
 
-    def signature_verifier(self, signature):
-        return self._req("GET", "/api/signature/verifier", params={"s": signature}, delai=6)
-
     # --- partage par lien (10 Mo, 7 jours)
     def partager(self, chemin):
         with open(chemin, "rb") as f:

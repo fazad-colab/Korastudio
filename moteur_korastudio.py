@@ -71,9 +71,8 @@ DEFAULT_CONFIG = {
     "format_cible": "PNG", "taille_preset": "Original", "taille_custom": "825x825",
     "garder_ratio": True, "modifier_original": False, "supprimer_exif": True,
     "fond_transparence": "RGBA", "rotation": "0", "miroir_h": False, "miroir_v": False,
-    "luminosite": "1.0", "contraste": "1.0", "nettete": "1.0", "niveau_gris": False,
+    "niveau_gris": False,
     "bordure_px": "0", "suffixe": "_korastudio",
-    "crop_gauche": "0", "crop_haut": "0", "crop_droite": "0", "crop_bas": "0",
     "filtre": "Aucun", "filigrane": "", "qualite": 90, "taille_cible_ko": "",
     "auto_rogner": False, "zone_mode": "Aucune", "zone_x": "30", "zone_y": "30", "zone_l": "40", "zone_h": "20",
     "fond_mode": "Original", "fond_couleur": "#FFFFFF", "fond_tolerance": 40,
@@ -172,13 +171,7 @@ def nettoyer_temp():
     return n
 
 
-_DIAG_FOND = ""
 _EXT_IMG = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
-_MOTS_FOND = ("bg", "fond", "back", "art", "wall", "arriere", "background", "bckg")
-
-
-def diagnostic_fond():
-    return _DIAG_FOND
 
 
 def _convertir_png(source, cible, max_px):
@@ -194,35 +187,8 @@ def _convertir_png(source, cible, max_px):
         im.save(cible, format="PNG")
 
 
-def definir_fond_utilisateur(chemin):
-    """L'utilisateur choisit sa propre image de fond depuis son téléphone."""
-    try:
-        cache = dossier_donnees() / "assets_cache"
-        cache.mkdir(parents=True, exist_ok=True)
-        try:
-            (cache / "bg_user.png").unlink()
-        except Exception:
-            pass
-        _convertir_png(chemin, cache / "bg_user.png", 1600)
-        return True
-    except Exception:
-        return False
-
-
-def retirer_fond_utilisateur():
-    try:
-        (dossier_donnees() / "assets_cache" / "bg_user.png").unlink()
-    except Exception:
-        pass
-
-
 def preparer_assets():
-    """Retourne (chemin_fond, chemin_logo) en PNG.
-
-    Ordre : image choisie par l'utilisateur, puis recherche dans assets/ (toute image
-    dont le nom évoque un fond, sinon la plus grande hors logo), sinon dégradé de secours.
-    """
-    global _DIAG_FOND
+    """Retourne le chemin du logo en PNG (cherché dans assets/), ou None."""
     cache = dossier_donnees() / "assets_cache"
     cache.mkdir(parents=True, exist_ok=True)
     base = dossier_app()
@@ -238,9 +204,6 @@ def preparer_assets():
         except Exception:
             pass
     logos = [f for f in images if "logo" in f.stem.lower() or "icon" in f.stem.lower()]
-    autres = [f for f in images if f not in logos and "preview" not in f.stem.lower()]
-    candidats_bg = [f for f in autres if any(m in f.stem.lower() for m in _MOTS_FOND)] or \
-        sorted(autres, key=lambda f: f.stat().st_size, reverse=True)
 
     logo_png = None
     if logos:
@@ -249,42 +212,7 @@ def preparer_assets():
             logo_png = str(cache / "logo.png")
         except Exception:
             pass
-
-    bg_png, erreur = None, ""
-    user = cache / "bg_user.png"
-    if user.exists():
-        bg_png, _DIAG_FOND = str(user), "Image de fond : choisie par vous"
-    else:
-        for f in candidats_bg:
-            try:
-                _convertir_png(f, cache / "bg_art.png", 1600)
-                bg_png, _DIAG_FOND = str(cache / "bg_art.png"), f"Image de fond : {f.name}"
-                break
-            except Exception as e:
-                erreur = f" ({f.name} illisible : {e})"
-    if not bg_png:
-        bg_png = _fond_degrade(cache / "bg_gen.png")
-        _DIAG_FOND = ("Aucune image de fond trouvée dans le dossier assets" + erreur +
-                      ". Utilisez « Choisir une image de fond » ci-dessous.")
-    return bg_png, logo_png
-
-
-def _fond_degrade(chemin):
-    """Fond de secours (dégradé violet) si aucune image n'est fournie."""
-    try:
-        if not chemin.exists():
-            w, h = 360, 800
-            im = Image.new("RGB", (w, h))
-            px = im.load()
-            for y in range(h):
-                t = y / (h - 1)
-                col = (int(18 + 60 * t), int(10 + 20 * t), int(40 + 90 * t))
-                for x in range(w):
-                    px[x, y] = col
-            im.save(chemin, format="PNG")
-        return str(chemin)
-    except Exception:
-        return None
+    return logo_png
 
 # --------------------------------------------------------------------------- images
 
@@ -425,24 +353,6 @@ def parser_taille(preset, custom_str, img_size):
     return img_size
 
 
-def _pct(cfg, cle):
-    try:
-        return max(0.0, min(45.0, float(cfg.get(cle, "0") or 0))) / 100.0
-    except Exception:
-        return 0.0
-
-
-def appliquer_recadrage(im, cfg):
-    w, h = im.size
-    if w < 4 or h < 4:
-        return im
-    x1, y1 = int(w * _pct(cfg, "crop_gauche")), int(h * _pct(cfg, "crop_haut"))
-    x2, y2 = int(w * (1 - _pct(cfg, "crop_droite"))), int(h * (1 - _pct(cfg, "crop_bas")))
-    if x2 - x1 >= 2 and y2 - y1 >= 2 and (x1, y1, x2, y2) != (0, 0, w, h):
-        return im.crop((x1, y1, x2, y2))
-    return im
-
-
 def appliquer_filtre(im, nom):
     if nom in (None, "", "Aucun"):
         return im
@@ -553,28 +463,6 @@ _RE_SIG = re.compile(rb"KORASTUDIO\|v[\d.]+\|OmniMath\|fazad-colab\|[A-Z_]+\|[0-
                      rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\|[0-9A-F]{10}")
 
 
-def lire_signature(chemin):
-    """Cherche la signature KoraStudio dans n'importe quel fichier (PNG, JPG, WEBP, PDF, MP4...)."""
-    try:
-        p = Path(chemin)
-        taille = p.stat().st_size
-        with open(p, "rb") as f:
-            data = f.read(262144)
-            if taille > 262144:
-                f.seek(max(262144, taille - 262144))
-                data += f.read()
-    except Exception:
-        return None
-    m = _RE_SIG.search(data) or _RE_SIG.search(data.replace(b"\x00", b""))  # PDF : texte en UTF-16
-    if not m:
-        return None
-    sig = m.group().decode()
-    corps, ctrl = sig.rsplit("|", 1)
-    valide = hashlib.sha256((corps + SIGN_SECRET).encode()).hexdigest()[:10].upper() == ctrl
-    parts = corps.split("|")
-    return {"signature": sig, "valide": valide, "operation": parts[4], "id": parts[5], "date": parts[6]}
-
-
 def fmt_octets(n):
     if n is None:
         return "?"
@@ -677,20 +565,8 @@ def couleur_aplat(cfg):
     return (0, 0, 0, 255) if cfg.get("fond_transparence") == "Noir" else (255, 255, 255, 255)
 
 
-def _enhance(im, cls, v):
-    """Luminosité / contraste / netteté sans abîmer la transparence."""
-    if im.mode in ("RGBA", "LA"):
-        alpha = im.getchannel("A")
-        base_mode = "RGB" if im.mode == "RGBA" else "L"
-        out = cls(im.convert(base_mode)).enhance(v).convert(im.mode)
-        out.putalpha(alpha)
-        return out
-    return cls(im).enhance(v)
-
-
 def transformer_image(im, cfg):
     """Pipeline complet de transformation (sans écriture disque)."""
-    im = appliquer_recadrage(im, cfg)
     if cfg.get("auto_rogner"):
         im = rogner_marges(im)
     im = appliquer_zone(im, cfg)
@@ -715,14 +591,6 @@ def transformer_image(im, cfg):
             im.putalpha(alpha)
     if im.mode in ("P", "1", "CMYK", "I;16", "I", "F"):
         im = im.convert("RGBA" if "transparency" in im.info else "RGB")
-    for cle, cls in (("luminosite", ImageEnhance.Brightness), ("contraste", ImageEnhance.Contrast),
-                     ("nettete", ImageEnhance.Sharpness)):
-        try:
-            v = max(0.0, min(5.0, float(cfg.get(cle, "1.0"))))
-            if abs(v - 1.0) > 1e-3:
-                im = _enhance(im, cls, v)
-        except Exception:
-            pass
     cible = parser_taille(cfg.get("taille_preset", "Original"), cfg.get("taille_custom", ""), im.size)
     if cible != im.size:
         if cfg.get("garder_ratio", True):
@@ -769,10 +637,6 @@ def construire_resultat(im, cfg):
 def dimensions_finales(taille, cfg):
     """Dimensions du résultat, calculées sans traiter les pixels (affichage immédiat)."""
     w, h = taille
-    x1, y1 = int(w * _pct(cfg, "crop_gauche")), int(h * _pct(cfg, "crop_haut"))
-    x2, y2 = int(w * (1 - _pct(cfg, "crop_droite"))), int(h * (1 - _pct(cfg, "crop_bas")))
-    if w >= 4 and h >= 4 and x2 - x1 >= 2 and y2 - y1 >= 2:
-        w, h = x2 - x1, y2 - y1
     if _int(cfg.get("rotation", "0"), 0) in (90, 270):
         w, h = h, w
     cw, ch = parser_taille(cfg.get("taille_preset", "Original"), cfg.get("taille_custom", ""), (w, h))

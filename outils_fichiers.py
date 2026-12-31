@@ -471,7 +471,15 @@ def lire_pour_affichage(chemin, max_octets=1_500_000):
                 lignes = [f"{i.file_size:>12,d}  {i.filename}".replace(",", " ") for i in z.infolist()[:2000]]
             return {"genre": "archive", "texte": f"{len(lignes)} élément(s)\n\n" + "\n".join(lignes), "format": ext,
                     "info": ""}
-        if ext in ("docx", "docm", "odt", "ods", "odp", "pptx", "xlsx", "epub", "rtf", "fb2"):
+        import lecteur_office
+        if ext in lecteur_office.EXTENSIONS:
+            t = lecteur_office.lire(p, ext)
+            if t:
+                return {"genre": "texte", "texte": t[:400000], "format": ext, "info": ""}
+            if ext in ("doc", "wps", "wpt", "xls", "et", "ppt", "pps", "dps"):
+                return {"genre": "binaire", "texte": "", "format": ext,
+                        "info": f"Ancien format .{ext} : ouvrez-le avec une autre application."}
+        if ext in ("odt", "ods", "odp", "epub", "rtf", "fb2"):
             t = texte_du_document(chemin, max_car=400000)
             if t:
                 return {"genre": "texte", "texte": t, "format": ext, "info": ""}

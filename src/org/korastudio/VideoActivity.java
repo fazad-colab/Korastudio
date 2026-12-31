@@ -1,5 +1,6 @@
 package org.korastudio;
 
+import android.media.AudioManager;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
@@ -52,6 +53,10 @@ public class VideoActivity extends Activity {
     private boolean muet = false;
     private boolean verrouille = false;
     private boolean paysage = false;
+    private boolean remplir = false;          // faux : adapter ; vrai : plein ecran (recadre)
+    private float departX, departY, departNiveau;
+    private boolean balayage = false;
+    private TextView indicateur;
 
     private View barreHaut, barreBas, boutonVerrou, colonneGauche, colonneDroite;
     private TextView titre, tempsActuel, tempsTotal, boutonVitesse;
@@ -186,6 +191,7 @@ public class VideoActivity extends Activity {
             enLecture = etat.getBoolean("lecture", true);
             index = etat.getInt("index", index);
             mode = etat.getInt("mode", mode);
+            remplir = etat.getBoolean("remplir", false);
             vitesse = etat.getInt("vitesse", vitesse);
             muet = etat.getBoolean("muet", false);
             paysage = etat.getBoolean("paysage", false);
@@ -292,13 +298,21 @@ public class VideoActivity extends Activity {
         barreBas = bas;
         racine.addView(bas, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
 
-        // toucher l'image : afficher / masquer les commandes
-        video.setOnTouchListener(new View.OnTouchListener() {
-            public boolean onTouch(View v, MotionEvent ev) {
-                if (ev.getAction() == MotionEvent.ACTION_UP) basculerCommandes();
-                return true;
-            }
+        // indicateur de volume / luminosite pendant le balayage
+        indicateur = texte("", 18);
+        indicateur.setBackgroundColor(0xB3000000);
+        indicateur.setPadding(dp(16), dp(10), dp(16), dp(10));
+        indicateur.setVisibility(View.GONE);
+        racine.addView(indicateur, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+
+        // toucher : afficher / masquer ; glisser a gauche : luminosite ; a droite : volume
+        racine.setOnTouchListener(new View.OnTouchListener() {
+            public boolean onTouch(View v, MotionEvent ev) { return toucher(v, ev); }
         });
+        video.setOnTouchListener(new View.OnTouchListener() {
+            public boolean onTouch(View v, MotionEvent ev) { return false; }
+        });
+        video.setClickable(false);
         setContentView(racine);
 
         progression.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -319,6 +333,12 @@ public class VideoActivity extends Activity {
                 if (position > 0) { video.seekTo(position); position = 0; }
                 if (enLecture) { video.start(); appliquerVitesse(); }
                 majIconeLecture();
+                video.post(new Runnable() { public void run() { appliquerFormat(); } });
+            }
+        });
+        video.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            public void onLayoutChange(View v, int g, int h, int d, int b, int og, int oh, int od, int ob) {
+                v.post(new Runnable() { public void run() { appliquerFormat(); } });
             }
         });
         video.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
@@ -435,6 +455,61 @@ public class VideoActivity extends Activity {
         dernierContact = System.currentTimeMillis();
     }
 
+    private boolean toucher(View v, MotionEvent ev) {
+        AudioManager audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+        int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+        boolean gauche = departX < v.getWidth() / 2f;
+        switch (ev.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                departX = ev.getX();
+                departY = ev.getY();
+                balayage = false;
+                if (departX < v.getWidth() / 2f) {
+                    float l = getWindow().getAttributes().screenBrightness;
+                    departNiveau = l < 0 ? 0.5f : l;
+                } else {
+                    departNiveau = audio.getStreamVolume(AudioManager.STREAM_MUSIC) / (float) max;
+                }
+                return true;
+            case MotionEvent.ACTION_MOVE:
+                float dy = departY - ev.getY();
+                // les bords haut et bas sont laisses aux gestes d'Android
+                if (!balayage && !verrouille && departY > dp(48) && departY < v.getHeight() - dp(48)
+                        && Math.abs(dy) > dp(16) && Math.abs(dy) > Math.abs(ev.getX() - departX)) balayage = true;
+                if (balayage) {
+                    float n = Math.max(0f, Math.min(1f, departNiveau + dy / (v.getHeight() * 0.7f)));
+                    if (gauche) {
+                        WindowManager.LayoutParams p = getWindow().getAttributes();
+                        p.screenBrightness = Math.max(0.02f, n);
+                        getWindow().setAttributes(p);
+                    } else {
+                        audio.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(n * max), 0);
+                        if (muet && dy > 0) basculerSon();
+                    }
+                    indicateur.setText((gauche ? "Luminosit\u00e9 " : "Volume ") + Math.round(n * 100) + " %");
+                    indicateur.setVisibility(View.VISIBLE);
+                }
+                return true;
+            case MotionEvent.ACTION_UP:
+                if (!balayage) basculerCommandes();
+                indicateur.setVisibility(View.GONE);
+                return true;
+            case MotionEvent.ACTION_CANCEL:
+                indicateur.setVisibility(View.GONE);
+                return true;
+        }
+        return true;
+    }
+
+    private void appliquerFormat() {
+        View r = (View) video.getParent();
+        float e = 1f;
+        if (remplir && r != null && video.getWidth() > 0 && video.getHeight() > 0)
+            e = Math.max(r.getWidth() / (float) video.getWidth(), r.getHeight() / (float) video.getHeight());
+        video.setScaleX(e);
+        video.setScaleY(e);
+    }
+
     private void pivoter() {
         paysage = !paysage;
         setRequestedOrientation(paysage ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
@@ -474,12 +549,16 @@ public class VideoActivity extends Activity {
     }
 
     private void menu() {
-        final String[] choix = {MODES[mode], "D\u00e9tails de la vid\u00e9o"};
+        final String[] choix = {MODES[mode], "D\u00e9tails de la vid\u00e9o",
+                remplir ? "Format : adapter \u00e0 l'\u00e9cran" : "Format : plein \u00e9cran (recadr\u00e9)"};
         new AlertDialog.Builder(this).setItems(choix, new DialogInterface.OnClickListener() {
             public void onClick(DialogInterface d, int quel) {
                 if (quel == 0) {
                     mode = (mode + 1) % MODES.length;
                     Toast.makeText(VideoActivity.this, MODES[mode], Toast.LENGTH_SHORT).show();
+                } else if (quel == 2) {
+                    remplir = !remplir;
+                    appliquerFormat();
                 } else {
                     details();
                 }
@@ -511,6 +590,7 @@ public class VideoActivity extends Activity {
         }
         o.putInt("index", index);
         o.putInt("mode", mode);
+        o.putBoolean("remplir", remplir);
         o.putInt("vitesse", vitesse);
         o.putBoolean("muet", muet);
         o.putBoolean("paysage", paysage);

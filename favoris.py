@@ -83,3 +83,18 @@ def supprimer_liste(nom):
     d = _lire()
     d["listes"].pop(nom, None)
     _ecrire(d)
+
+
+def ajouter_a_liste(nom, chemins):
+    actuels = listes().get(nom, [])
+    enregistrer_liste(nom, actuels + [str(c) for c in chemins if str(c) not in actuels])
+
+
+def renommer_liste(ancien, nouveau):
+    d = _lire()
+    nouveau = (nouveau or "").strip()
+    if not nouveau or nouveau in d["listes"] or ancien not in d["listes"]:
+        return False
+    d["listes"][nouveau] = d["listes"].pop(ancien)
+    _ecrire(d)
+    return True
