@@ -222,6 +222,22 @@ jobs:
           grep -n -E "HTTPError|FAILURE:|What went wrong|Could not|Duplicate class|Command failed" build.log \
             | tail -6 | while read -r l; do echo "::error::${l:0:300}"; done
 
+      - name: Détail de l'erreur Gradle
+        if: failure() && steps.build.outcome == 'failure'
+        run: |
+          df -h / | tee -a build.log
+          dist=.buildozer/android/platform/build-arm64-v8a/dists/korastudio
+          if [ -x "$dist/gradlew" ]; then
+            (cd "$dist" && ./gradlew assembleRelease --stacktrace) > gradle.log 2>&1 || true
+            cat gradle.log >> build.log
+            {
+              echo '## Cause Gradle'
+              echo '```'
+              grep -E "Caused by|What went wrong|Exception:|No space|BUILD " gradle.log | head -40
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Envoyer le log complet
         if: always()
         uses: actions/upload-artifact@v4
